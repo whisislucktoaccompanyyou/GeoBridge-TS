@@ -11,7 +11,7 @@ from data.fundus_manifest import read_manifest, write_manifest
 FIELDS = ['sample_id', 'subject_id', 'split', 'image_pool', 'image_path', 'gt_mask_path', 'fov_path', 'annotation_source']
 
 
-def build(cfg, index=False):
+def build(cfg, index=False, allow_missing_fov=False):
     sources = cfg['sources']
     if index:
         rows = []
@@ -67,7 +67,7 @@ def build(cfg, index=False):
     tmp = output.with_name(output.name+'.checking')
     write_manifest(tmp, result)
     try:
-        read_manifest(tmp, cfg['paths']['data_root'], False, cfg['data']['require_fov'])
+        read_manifest(tmp, cfg['paths']['data_root'], False, cfg['data']['require_fov'] and not allow_missing_fov)
         tmp.replace(output)
     finally:
         if tmp.is_file():
@@ -82,9 +82,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
     parser.add_argument('--index', action='store_true')
+    parser.add_argument('--allow-missing-fov', action='store_true',
+                        help='仅允许本次清单缺少FOV；默认仍按配置要求FOV，训练阶段不受影响')
     args = parser.parse_args()
     import json
-    print(json.dumps(build(load_config(args.config), args.index), ensure_ascii=False, indent=2))
+    print(json.dumps(build(load_config(args.config), args.index, args.allow_missing_fov), ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':
