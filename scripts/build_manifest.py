@@ -42,7 +42,8 @@ def build(cfg, index=False, allow_missing_fov=False):
     with metadata.open(encoding='utf-8-sig', newline='') as f:
         rows = list(csv.DictReader(f))
     result = []
-    for row in rows:
+    total = len(rows)
+    for index, row in enumerate(rows, 1):
         if row['image_pool'] not in ('labeled', 'unlabeled'):
             raise ValueError('image_pool必须为labeled或unlabeled')
         pool = row.pop('image_pool')
@@ -60,6 +61,8 @@ def build(cfg, index=False, allow_missing_fov=False):
         row.update(width=width, height=height, image_sha256=sha256(row['image_path']),
                    coordinate_frame='exif_transposed_original', mock=False)
         result.append(row)
+        if index == 1 or index % 100 == 0 or index == total:
+            print(f'进度 {index}/{total}: {row["sample_id"]}', flush=True)
     output = Path(cfg['paths']['input_manifest'])
     if output.exists():
         raise FileExistsError('input_manifest已存在；为新数据版本指定新文件，不覆盖旧清单')
