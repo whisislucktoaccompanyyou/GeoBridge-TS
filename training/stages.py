@@ -38,14 +38,18 @@ class Pipeline:
             ('image_path', 'gt_mask_path', 'pseudo_mask_path', 'fov_path', 'label_weight_path', 'transform_path') if r.get(k)}) for r in self.rows])
         self.paired = [r for r in self.rows if r['split'] == 'train' and r.get('pseudo_status') == 'accepted']
         self.labeled = [r for r in self.rows if r['split'] == 'train' and r.get('gt_mask_path')]
-        self.unlabeled = [r for r in original if r['split'] == 'train']
+        self.unlabeled = [r for r in original if r['split'] == 'train' and
+                          (not cfg['data'].get('unlabeled_only') or not r.get('gt_mask_path'))]
         self.validation = [r for r in self.rows if r['split'] == 'val' and r.get('gt_mask_path')]
         self.size = cfg['data']['image_size']
 
     def ckpt(self, stage):
         return self.run/'checkpoints'/STAGE_PATHS[stage]
 
-    def prepare(self):
+    def round_dir(self, feedback_round):
+        return self.run if feedback_round == 1 else self.run/f'round_{feedback_round:02d}'
+
+    def prepare(self, progress=None):
         snapshot = self.run/'prepared.json'
         if snapshot.is_file():
             previous = json.loads(snapshot.read_text(encoding='utf-8'))
@@ -56,14 +60,18 @@ class Pipeline:
                                   train_unlabeled=len(self.unlabeled), validation=len(self.validation), mock=self.cfg.get('mock', False)))
         atomic_json(self.run/'config.sanitized.json', public_config(self.cfg))
         write_manifest(self.run/'manifest.snapshot.jsonl', self.rows)
-        for row in self.paired:
-            batch = load_sample(row, self.size)
-            folder = self.run/'geometry'
-            folder.mkdir(exist_ok=True)
-            temp = folder/(row['sample_id']+'.tmp')
-            with temp.open('wb') as f:
-                np.save(f, batch['geometry'].numpy()[0])
-            temp.replace(folder/(row['sample_id']+'.npy'))
+        folder = self.run/'geometry'
+        folder.mkdir(exist_ok=True)
+        for index, row in enumerate(self.paired, 1):
+            dest = folder/(row['sample_id']+'.npy')
+            if not dest.is_file():
+                batch = load_sample(row, self.size)
+                temp = dest.with_suffix('.tmp')
+                with temp.open('wb') as f:
+                    np.save(f, batch['geometry'].numpy()[0])
+                temp.replace(dest)
+            if progress:
+                progress(index, len(self.paired))
         return dict(data_version=self.data_version, labeled=len(self.labeled), pseudo=len(self.paired), validation=len(self.validation))
 
     def device(self):
@@ -84,10 +92,16 @@ class Pipeline:
             raise ValueError(f'依赖阶段尚未完成配置预算: {stage}')
         return state, sha256(path)
 
-    def generation_dependencies(self):
+    def generation_dependencies(self, feedback_round=1):
         states, hashes = {}, {}
         for stage in ('train-g0', 'train-bridge', 'init-teacher'):
             states[stage], hashes[stage] = self.dependency(stage)
+        if feedback_round > 1:
+            path = self.round_dir(feedback_round-1)/'checkpoints/student_last.pt'
+            state = read_checkpoint(path, self.cfg, self.data_version, 'train-student-teacher')
+            if state['step'] != (feedback_round-1)*self.cfg['training']['student_steps']:
+                raise ValueError('上一轮学生训练必须完成后才能刷新合成缓存')
+            states['feedback'], hashes['feedback'] = state, sha256(path)
         return states, hashes
 
     def initialize_teacher(self, resume=False):
@@ -106,7 +120,7 @@ class Pipeline:
                         self.cfg, self.data_version, {'warmup': digest})
         return dict(teacher=model_fingerprint(teacher))
 
-    def train(self, stage, resume=False):
+    def train(self, stage, resume=False, *, feedback_round=1, progress=None):
         self.prepare()
         c, tcfg = self.cfg, self.cfg['training']
         budget_key = {'train-g0': 'g0_steps', 'warmup-student': 'warmup_steps',
@@ -116,12 +130,18 @@ class Pipeline:
             raise ValueError(f'training.{budget_key}尚未填写正数正式训练预算')
         if stage in ('warmup-student', 'train-student-teacher') and not self.validation:
             raise ValueError('学生训练需要独立人工标注验证集以选择检查点')
+        if feedback_round < 1 or (feedback_round != 1 and stage != 'train-student-teacher'):
+            raise ValueError('轮次仅用于学生教师训练')
+        round_folder = self.round_dir(feedback_round)
+        round_folder.mkdir(exist_ok=True)
+        round_start = (feedback_round-1)*max_steps
+        max_steps += round_start
         device = self.device()
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
         seed_everything(c['seed'])
         models, frozen, optimizers, samplers, dependencies = {}, {}, {}, {}, {}
-        pools = {}
+        pools, feedback = {}, None
         if stage == 'train-g0':
             models = {'g0': InitialGenerator(c).to(device), 'discriminator': make_discriminator(c).to(device)}
             pools['paired'] = self.paired
@@ -135,25 +155,27 @@ class Pipeline:
             teacher_state, tdigest = self.dependency('init-teacher')
             dependencies = {'g0': digest, 'teacher': tdigest}
             frozen['g0'] = freeze(load_model(state, 'g0', InitialGenerator(c).to(device)))
-            frozen['teacher'] = freeze(load_model(teacher_state, 'teacher', SegmentationCore(c).to(device)))
+            frozen['teacher'] = freeze(load_model(teacher_state, 'teacher', SegmentationCore(c)))
             models = {'bridge': self.bridge_model().to(device)}
             pools['paired'] = self.paired
             optimizers['bridge'] = torch.optim.Adam(models['bridge'].parameters(), lr=tcfg['bridge_lr'])
         else:
-            states, hashes = self.generation_dependencies()
+            states, hashes = self.generation_dependencies(feedback_round)
+            feedback = states.get('feedback')
             version = fingerprint(dict(dependencies=hashes, data=self.data_version, config=scientific_config(c)))
             if not c['synthesis']['quality_approved']:
                 raise ValueError('请检查G0/SB/GPG实际输出后设置synthesis.quality_approved=true；此人工准入开关不改变训练指纹')
-            synthetic = read_synthetic_pairs(self.run/'synthetic/manifest.jsonl', self.paired, version, c['data']['allow_mock'])
-            dependencies = dict(hashes, cache=sha256(self.run/'synthetic/manifest.jsonl'))
+            cache = round_folder/'synthetic/manifest.jsonl'
+            synthetic = read_synthetic_pairs(cache, self.paired, version, c['data']['allow_mock'])
+            dependencies = dict(hashes, cache=sha256(cache))
             models['student'] = load_model(states['init-teacher'], 'student', SegmentationCore(c).to(device))
             models['teacher'] = freeze(load_model(states['init-teacher'], 'teacher', SegmentationCore(c).to(device)))
-            frozen['g0'] = freeze(load_model(states['train-g0'], 'g0', InitialGenerator(c).to(device)))
-            frozen['bridge'] = freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model().to(device)))
+            frozen['g0'] = freeze(load_model(states['train-g0'], 'g0', InitialGenerator(c)))
+            frozen['bridge'] = freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model()))
             pools = dict(labeled=self.labeled, synthetic=synthetic, unlabeled=self.unlabeled)
             optimizers['student'] = torch.optim.Adam(models['student'].parameters(), lr=tcfg['student_lr'])
         assert_independent(*models.values(), *frozen.values())
-        atomic_json(self.run/(stage+'.models.json'), dict(
+        atomic_json(round_folder/(stage+'.models.json'), dict(
             mock=c.get('mock', False), device=str(device), torch_version=str(torch.__version__),
             canvas=[self.size, self.size], image_channels=1,
             models={k: dict(parameters=sum(p.numel() for p in m.parameters()),
@@ -168,7 +190,7 @@ class Pipeline:
         schedulers = {k: torch.optim.lr_scheduler.LambdaLR(o, lambda step: 1.) for k, o in optimizers.items()}
         use_amp = bool(tcfg['amp'] and device.type == 'cuda')
         scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
-        path = self.ckpt(stage)
+        path = round_folder/'checkpoints'/STAGE_PATHS[stage]
         start, ema_steps, best_score = 0, 0, None
         if path.is_file():
             if not resume:
@@ -178,6 +200,9 @@ class Pipeline:
             start, ema_steps, best_score = state['step'], state['ema_steps'], state['best_score']
         elif resume:
             raise FileNotFoundError(f'--resume但缺少阶段检查点: {path}')
+        elif feedback is not None:
+            restore_training(feedback, models, optimizers, schedulers, scaler, samplers)
+            start, ema_steps = feedback['step'], feedback['ema_steps']
         def next_batch(name, target='pseudo_mask_path'):
             pool = pools[name]
             row = pool[samplers[name].next()]
@@ -188,8 +213,10 @@ class Pipeline:
             save_checkpoint(dest, stage, step, all_models, optimizers, schedulers, scaler, samplers,
                             c, self.data_version, dependencies, ema_steps, best_score)
         # Save even before the first update: interrupted runs have a deterministic restart point.
-        if start == 0 and not path.is_file():
-            save(0)
+        if not path.is_file():
+            save(start)
+        if progress:
+            progress(start-round_start, max_steps-round_start)
         for step in range(start, max_steps):
             tick = time.perf_counter()
             for name, m in models.items():
@@ -294,27 +321,32 @@ class Pipeline:
                 if best_score is None or score > best_score:
                     best_score = score
                     if stage == 'train-student-teacher':
-                        save(step+1, self.run/'checkpoints/student_best.pt')
-            with (self.run/'training.jsonl').open('a', encoding='utf-8') as f:
+                        save(step+1, round_folder/'checkpoints/student_best.pt')
+            with (round_folder/'training.jsonl').open('a', encoding='utf-8') as f:
                 f.write(json.dumps(log, ensure_ascii=False)+'\n')
             if (step+1) % tcfg['checkpoint_every'] == 0 or step+1 == max_steps:
                 save(step+1)
+            if progress:
+                progress(step+1-round_start, max_steps-round_start,
+                         peak_memory_bytes=log['peak_memory_bytes'],
+                         validation_dice=log.get('validation_dice'))
         return dict(stage=stage, steps=max_steps, checkpoint=str(path), ema_steps=ema_steps)
 
-    def synthesize(self, resume=False):
+    def synthesize(self, resume=False, *, feedback_round=1, progress=None):
         self.prepare()
         if not self.paired:
             raise ValueError('没有accepted训练伪标签')
         device = self.device()
-        states, hashes = self.generation_dependencies()
+        states, hashes = self.generation_dependencies(feedback_round)
         version = fingerprint(dict(dependencies=hashes, data=self.data_version, config=scientific_config(self.cfg)))
         g0 = freeze(load_model(states['train-g0'], 'g0', InitialGenerator(self.cfg).to(device)))
         bridge = freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model().to(device)))
-        teacher = freeze(load_model(states['init-teacher'], 'teacher', SegmentationCore(self.cfg).to(device)))
+        teacher_state = states.get('feedback', states['init-teacher'])
+        teacher = freeze(load_model(teacher_state, 'teacher', SegmentationCore(self.cfg).to(device)))
         assert_independent(g0, bridge, teacher)
         frozen_versions = {'g0': model_fingerprint(g0), 'bridge': model_fingerprint(bridge), 'teacher': model_fingerprint(teacher)}
-        folder = self.run/'synthetic'
-        folder.mkdir(exist_ok=True)
+        folder = self.round_dir(feedback_round)/'synthetic'
+        folder.mkdir(parents=True, exist_ok=True)
         path = folder/'manifest.jsonl'
         old = {}
         if path.is_file():
@@ -336,6 +368,8 @@ class Pipeline:
                 if previous['generation_version'] != version or sha256(previous['image_path']) != previous['image_sha256'] or sha256(previous['pseudo_mask_path']) != p['pseudo_sha256'] or sha256(previous['generation_metadata']) != previous['generation_metadata_sha256']:
                     raise ValueError('已有合成产物指纹变化；使用新run_dir，不覆盖旧版本')
                 rows.append(previous)
+                if progress:
+                    progress(index+1, len(self.paired), reused=True)
                 continue
             seed_everything(seed)
             generator = torch.Generator(device=device).manual_seed(seed)
@@ -354,6 +388,8 @@ class Pipeline:
             start = time.perf_counter()
             y, gpg_log = sample_bridge(bridge, x0, batch['geometry'], batch['mask'], batch['valid'], batch['weight'], teacher,
                                        self.cfg['bridge'], self.cfg['gpg'], generator)
+            if not torch.isfinite(y).all():
+                raise RuntimeError(f'合成图出现非有限像素: {sid}')
             y = torch.where(batch['valid'] > 0, y, -torch.ones_like(y))
             output = np.clip((restore_probability(y, batch['info'])+1)*127.5, 0, 255).round().astype(np.uint8)
             save_png(image_path, output)
@@ -366,7 +402,8 @@ class Pipeline:
                 seconds=time.perf_counter()-start, mock=self.cfg.get('mock', False)))
             r['generation_metadata'], r['generation_metadata_sha256'] = str(meta_path), sha256(meta_path)
             rows.append(r)
-            write_manifest(path, rows)
+            if progress:
+                progress(index+1, len(self.paired))
         write_manifest(path, rows)
         read_synthetic_pairs(path, self.paired, version, self.cfg['data']['allow_mock'])
         return dict(generated=len(rows), generation_version=version, manifest=str(path))

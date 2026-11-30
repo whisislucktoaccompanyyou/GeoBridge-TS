@@ -13,7 +13,7 @@ def save_png(path, mask):
     os.replace(tmp, path)
 
 
-def check_quality(mask, row, cfg):
+def check_quality(mask, row, cfg, *, outside_tolerance=0.):
     reasons = []
     if mask.shape != (row['height'], row['width']) or not np.isin(mask, [0, 255]).all():
         return 'rejected', dict(reasons=['错误尺寸或像素值'])
@@ -34,9 +34,11 @@ def check_quality(mask, row, cfg):
         reasons.append('前景比例异常')
     if components > cfg['max_components']:
         reasons.append('连通分量数量异常')
-    if ((mask > 0) & ~valid).any():
+    outside = float(((mask > 0) & ~valid).sum()/max(1, (mask > 0).sum()))
+    if outside > outside_tolerance:
         reasons.append('视野外存在血管像素')
-    return ('needs_review' if reasons else 'accepted'), dict(foreground_fraction=fraction, components=components, reasons=reasons)
+    return ('needs_review' if reasons else 'accepted'), dict(foreground_fraction=fraction, components=components,
+                                                            outside_fov_fraction=outside, reasons=reasons)
 
 
 def save_overlay(path, row, mask):

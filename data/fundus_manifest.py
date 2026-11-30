@@ -56,7 +56,9 @@ def read_manifest(path, root, allow_mock=False, require_fov=True):
         if r.get('gt_mask_path') and not r.get('annotation_source'):
             raise ValueError('人工标注必须记录 annotation_source')
         if r.get('pseudo_mask_path'):
-            fields = ('pseudo_status', 'pseudo_version', 'prompt_sha256', 'model', 'request_job_key', 'pseudo_sha256', 'transform_path')
+            fields = ('pseudo_status', 'pseudo_version', 'pseudo_sha256', 'transform_path')
+            if r.get('pseudo_source') != 'local_import':
+                fields += ('prompt_sha256', 'model', 'request_job_key')
             if any(not r.get(k) for k in fields) or r['pseudo_status'] != 'accepted':
                 raise ValueError('训练伪标签必须 accepted 且有完整来源')
             if sha256(r['pseudo_mask_path']) != r['pseudo_sha256']:

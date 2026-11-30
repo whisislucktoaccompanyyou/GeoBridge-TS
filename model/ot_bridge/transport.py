@@ -54,7 +54,20 @@ def solve_conditional_ot(sources, targets, source_condition_ids, target_conditio
         cost, epsilon = cost/x.shape[1], epsilon/x.shape[1]
     elif reduction != 'sum':
         raise ValueError('cost reduction 必须为sum或mean')
-    result = log_sinkhorn(cost, epsilon, tolerance, max_iterations)
+    if cost.shape == (2, 2) and torch.isfinite(cost).all() and epsilon > 0:
+        # Uniform 2x2 marginals force a symmetric plan. Solve the scalar
+        # optimality equation directly, including at very small epsilon.
+        log_odds = ((cost[0, 1]-cost[0, 0])+(cost[1, 0]-cost[1, 1]))/(2*epsilon)
+        diagonal, off_diagonal = log_odds.sigmoid()*.5, (-log_odds).sigmoid()*.5
+        plan = torch.stack((diagonal, off_diagonal, off_diagonal, diagonal)).reshape(2, 2)
+        residual = float((plan.sum(1)-.5).abs().max())
+        if residual > tolerance:
+            raise RuntimeError(f'2x2 OT 超过边缘分布容差: {residual}')
+        result = OTResult(plan, dict(converged=True, iterations=0, marginal_error=residual,
+                                    iteration_residual=0., total_mass=float(plan.sum()),
+                                    entropy=float(-(plan*plan.clamp_min(1e-300).log()).sum())))
+    else:
+        result = log_sinkhorn(cost, epsilon, tolerance, max_iterations)
     result.diagnostics.update(condition_id=source_condition_ids[0], cost_reduction=reduction,
                               epsilon=epsilon, coordinates=x.shape[1])
     return result

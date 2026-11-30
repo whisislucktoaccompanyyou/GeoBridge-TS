@@ -95,6 +95,33 @@ def test_formal_config_rejects_mock_and_missing_budgets(mock_data):
         Pipeline(c).train('warmup-student')
 
 
+def test_feedback_round_uses_updated_teacher_and_continues_student(base, tmp_path):
+    holder = {}
+    run_smoke(base, tmp_path, before_student=lambda p: holder.update(pipeline=p))
+    pipeline = holder['pipeline']
+    round_one = read_checkpoint(pipeline.ckpt('train-student-teacher'), pipeline.cfg)
+    pipeline.synthesize(feedback_round=2)
+    refreshed = pipeline.round_dir(2)
+    for row in pipeline.paired:
+        name = row['sample_id']+'.json'
+        first = json.loads((tmp_path/'synthetic'/name).read_text(encoding='utf-8'))
+        second = json.loads((refreshed/'synthetic'/name).read_text(encoding='utf-8'))
+        assert second['model_fingerprints']['teacher'] == round_one['model_fingerprints']['teacher']
+        assert first['model_fingerprints']['teacher'] != second['model_fingerprints']['teacher']
+        for key in ('seed', 'reference_sample_id', 'pseudo_sha256'):
+            assert first['cache_row'][key] == second['cache_row'][key]
+
+    pipeline.train('train-student-teacher', feedback_round=2)
+    student_path = refreshed/'checkpoints/student_last.pt'
+    round_two = read_checkpoint(student_path, pipeline.cfg)
+    assert round_two['step'] == 4 and round_two['ema_steps'] == 4
+    optimizer_state = next(iter(round_two['optimizers']['student']['state'].values()))
+    assert optimizer_state['step'] == 4
+    pipeline.synthesize(resume=True, feedback_round=2)
+    pipeline.train('train-student-teacher', resume=True, feedback_round=2)
+    assert sha256(pipeline.ckpt('train-student-teacher')) == round_two['dependencies']['feedback']
+
+
 def test_binary_png_fixture_is_supported(base):
     from pseudo_labels.parsers import parse_response
     path = Path(__file__).parent/'fixtures/binary_png_response.json'
