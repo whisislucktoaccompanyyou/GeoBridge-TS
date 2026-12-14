@@ -1,7 +1,33 @@
 # 真实配置保留在本机；公开仓库使用空密钥的example配置。
 config/geobridge_ts.toml
 config/*.local.toml
-runs/
+# 本地数据清单和实验产物；保留代码、配置模板及 tests/fixtures。
+/manifests/
+/runs/
+/实验结果汇总/
+/outputs/
+/results/
+/checkpoints/
+/logs/
+
+# 模型权重、运行日志和任务账本（输出位置可在配置中修改）。
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.log
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Python 缓存和本地环境。
 __pycache__/
 .pytest_cache/
-*.pyc
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/

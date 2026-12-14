@@ -2,7 +2,7 @@ import json
 import os
 import re
 from pathlib import Path
-from PIL import Image, ImageOps
+from PIL import Image
 from configuration import sha256
 
 PATH_FIELDS = ('image_path', 'gt_mask_path', 'pseudo_mask_path', 'fov_path', 'label_weight_path', 'transform_path')
@@ -49,7 +49,12 @@ def read_manifest(path, root, allow_mock=False, require_fov=True):
         if sha256(r['image_path']) != r['image_sha256']:
             raise ValueError(f'原图哈希不匹配: {r["sample_id"]}')
         with Image.open(r['image_path']) as im:
-            if ImageOps.exif_transpose(im).size != (r['width'], r['height']):
+            # Dimensions after EXIF transposition need only the header, avoiding
+            # repeated full-resolution JPEG decoding during manifest validation.
+            size = im.size
+            if im.getexif().get(274, 1) in (5, 6, 7, 8):
+                size = size[::-1]
+            if size != (r['width'], r['height']):
                 raise ValueError('清单原图尺寸与统一方向坐标不匹配')
         if require_fov and not r.get('fov_path'):
             raise ValueError(f'缺少 FOV: {r["sample_id"]}')

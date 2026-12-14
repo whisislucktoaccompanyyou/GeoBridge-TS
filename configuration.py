@@ -85,6 +85,25 @@ def validate_local(c):
         raise ValueError('学习率必须为正')
     if not .5 <= train['confidence_threshold'] <= 1 or train['uncertainty_threshold'] < 0:
         raise ValueError('不确定性/置信度阈值无效')
+    if train.get('generator_reference_policy', 'paired') not in ('paired', 'different_training_subject'):
+        raise ValueError('生成训练参考策略无效')
+    if not 0 <= train.get('bridge_background_weight', 1.) <= 1:
+        raise ValueError('桥背景权重必须在[0,1]')
+    if train.get('teacher_initialization', 'last') not in ('last', 'best'):
+        raise ValueError('教师初始化需要 last 或 best')
+    if b.get('sampler', 'euler') not in ('euler', 'brownian'):
+        raise ValueError('桥采样器需要 euler 或 brownian')
+    if 'times' in g and any(not 0 <= value < 1 for value in g['times']):
+        raise ValueError('GPG 时间必须在[0,1)')
+    if train.get('generator_checkpoint_policy', 'last') not in ('last', 'proxy_best'):
+        raise ValueError('生成权重选择需要 last 或 proxy_best')
+    if train.get('gradient_diagnostics_every', 0) < 0:
+        raise ValueError('梯度诊断频率必须非负')
+    diagnostics = c.get('diagnostics', {})
+    if diagnostics.get('monitor_samples', 4) < 1:
+        raise ValueError('诊断样本数必须为正')
+    if any(value < 1 for value in diagnostics.get('sampling_steps', [25])):
+        raise ValueError('诊断采样步数必须为正')
 
 
 def public_config(cfg):
@@ -103,3 +122,59 @@ def scientific_config(cfg):
 
 def config_version(cfg):
     return fingerprint(scientific_config(cfg))
+
+
+BUDGET_KEYS = ('g0_steps', 'warmup_steps', 'bridge_steps', 'student_steps')
+
+
+def execution_config(cfg):
+    """A run may extend budgets without changing its numerical experiment."""
+    result = scientific_config(cfg)
+    for key in BUDGET_KEYS + ('checkpoint_every', 'validate_every', 'device'):
+        result['training'].pop(key, None)
+    return result
+
+
+def checkpoint_config(cfg, stage):
+    """Compare the inputs to one learned stage, including legacy defaults."""
+    model = copy.deepcopy(cfg['model'])
+    segmentation = stage in ('warmup-student', 'init-teacher', 'train-student-teacher')
+    for key in ('bridge_channels', 'bridge_mults'):
+        if stage != 'train-bridge':
+            model.pop(key, None)
+    if segmentation:
+        for key in ('diffusion_steps', 'beta_start', 'beta_end', 'g0_timestep'):
+            model.pop(key, None)
+    keys = {
+        'train-g0': ('g0_lr', 'discriminator_lr', 'g0_reconstruction_weight',
+                     'g0_adversarial_weight', 'g0_denoising_weight'),
+        'warmup-student': ('warmup_lr', 'lambda_a'),
+        'train-bridge': ('bridge_lr',),
+        'train-student-teacher': ('student_lr', 'lambda_a', 'lambda_c', 'lambda_u',
+                                 'u_ramp_steps', 'ema_decay', 'weak_predictions',
+                                 'confidence_threshold', 'uncertainty_threshold'),
+        'init-teacher': (),
+    }[stage]
+    training = {key: cfg['training'][key] for key in keys}
+    if stage != 'init-teacher':
+        for key in ('batch_size', 'num_workers', 'amp', 'gradient_clip'):
+            training[key] = cfg['training'][key]
+    if stage in ('train-g0', 'train-bridge'):
+        training['generator_reference_policy'] = cfg['training'].get('generator_reference_policy', 'paired')
+        training['generator_holdout_subjects'] = cfg['training'].get('generator_holdout_subjects', [])
+    if stage == 'train-g0':
+        training['conditional_discriminator'] = cfg['training'].get('conditional_discriminator', False)
+    if stage == 'train-bridge':
+        training['bridge_background_weight'] = cfg['training'].get('bridge_background_weight', 1.)
+    result = dict(model=model, data=cfg['data'], seed=cfg['seed'], training=training,
+                  mock=cfg.get('mock', False))
+    if stage == 'train-bridge':
+        result['bridge'] = {key: value for key, value in cfg['bridge'].items()
+                            if key not in ('sampling_steps', 'sampler')}
+    return result
+
+
+def generation_config(cfg):
+    return dict(model=cfg['model'], data=cfg['data'], bridge=cfg['bridge'], gpg=cfg['gpg'],
+                seed=cfg['synthesis']['seed'], reference_policy=cfg['synthesis']['reference_policy'],
+                mock=cfg.get('mock', False))

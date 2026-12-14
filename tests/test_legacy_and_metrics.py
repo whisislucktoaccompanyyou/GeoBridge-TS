@@ -3,6 +3,7 @@ import numpy as np
 import torch
 from model.segmentation_core import SegmentationCore, InitialGenerator, assert_independent, freeze
 from training.evaluation import segmentation_metrics, pr_auc
+from training.generator_gradients import loss_gradient_diagnostics
 
 
 def test_reused_legacy_core_has_gpg_input_gradient(base):
@@ -20,6 +21,10 @@ def test_reused_legacy_core_has_gpg_input_gradient(base):
     assert all(p.grad is None for p in teacher.parameters())
     # Real original G0 source path, not the tiny smoke backend.
     y, denoise = generator((x.detach()>0).float(), x.detach(), return_denoising=True)
+    diagnostics = loss_gradient_diagnostics(generator, dict(reconstruction=y.abs().mean(),
+        adversarial=y.square().mean(), denoising=denoise))
+    assert diagnostics['parameter_scope'] == 'denoise_fn.final_conv'
+    assert all(np.isfinite(value) for value in diagnostics['weighted_gradient_norms'].values())
     (y.square().mean()+denoise).backward()
     assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in generator.parameters())
 

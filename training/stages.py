@@ -1,11 +1,13 @@
 import copy
 import json
+import math
 import time
 from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
-from configuration import fingerprint, public_config, sha256, scientific_config, config_version
+from configuration import (fingerprint, public_config, sha256, scientific_config, config_version,
+                           execution_config, generation_config)
 from data.fundus_manifest import read_manifest, merge_manifests, atomic_json, write_manifest
 from data.paired_pseudo import load_sample, StatefulSampler, appearance, restore_probability
 from data.synthetic_pairs import read_synthetic_pairs
@@ -16,7 +18,9 @@ from model.ot_bridge.transport import solve_conditional_ot, sample_pair
 from pseudo_labels.quality import save_png
 from training.losses import segmentation_loss, masked_bce
 from training.checkpoints import (seed_everything, save_checkpoint, read_checkpoint, load_model,
-                                  restore_training, model_fingerprint)
+                                  restore_training, model_fingerprint, import_weights, rng_state, restore_rng,
+                                  retain_generator_checkpoint)
+from training.generator_gradients import loss_gradient_diagnostics
 
 
 STAGE_PATHS = {'train-g0': 'g0_last.pt', 'warmup-student': 'warmup_last.pt', 'init-teacher': 'teacher_init.pt',
@@ -42,6 +46,8 @@ class Pipeline:
                           (not cfg['data'].get('unlabeled_only') or not r.get('gt_mask_path'))]
         self.validation = [r for r in self.rows if r['split'] == 'val' and r.get('gt_mask_path')]
         self.size = cfg['data']['image_size']
+        held_out = set(cfg['training'].get('generator_holdout_subjects', []))
+        self.generator_training = [r for r in self.paired if r['subject_id'] not in held_out]
 
     def ckpt(self, stage):
         return self.run/'checkpoints'/STAGE_PATHS[stage]
@@ -53,7 +59,8 @@ class Pipeline:
         snapshot = self.run/'prepared.json'
         if snapshot.is_file():
             previous = json.loads(snapshot.read_text(encoding='utf-8'))
-            if previous['data_version'] != self.data_version or previous['config_version'] != config_version(self.cfg):
+            old_config = json.loads((self.run/'config.sanitized.json').read_text(encoding='utf-8'))
+            if previous['data_version'] != self.data_version or execution_config(old_config) != execution_config(self.cfg):
                 raise ValueError('run_dir已经绑定其他数据/配置版本；请使用新运行目录')
         atomic_json(snapshot, dict(data_version=self.data_version, config_version=config_version(self.cfg),
                                   train_labeled=len(self.labeled), train_paired=len(self.paired),
@@ -86,26 +93,60 @@ class Pipeline:
 
     def dependency(self, stage):
         path = self.ckpt(stage)
+        explicit = self.cfg['training'].get(stage.replace('train-', '')+'_checkpoint')
+        if explicit:
+            path = Path(explicit)
         state = read_checkpoint(path, self.cfg, self.data_version, stage)
         budget_key = {'train-g0': 'g0_steps', 'warmup-student': 'warmup_steps', 'train-bridge': 'bridge_steps'}.get(stage)
-        if budget_key and state['step'] < self.cfg['training'][budget_key]:
+        if not explicit and budget_key and state['step'] < self.cfg['training'][budget_key]:
             raise ValueError(f'依赖阶段尚未完成配置预算: {stage}')
+        if (not explicit and stage in ('train-g0', 'train-bridge') and
+                self.cfg['training'].get('generator_checkpoint_policy', 'last') == 'proxy_best'):
+            path = path.with_name(stage.replace('train-', '')+'_best.pt')
+            selected = read_checkpoint(path, self.cfg, self.data_version, stage)
+            if selected['dependencies'] != state['dependencies']:
+                raise ValueError('候选权重与最后检查点的上游依赖不匹配')
+            state = selected
         return state, sha256(path)
 
     def generation_dependencies(self, feedback_round=1):
         states, hashes = {}, {}
         for stage in ('train-g0', 'train-bridge', 'init-teacher'):
             states[stage], hashes[stage] = self.dependency(stage)
+        bridge_dependencies = states['train-bridge']['dependencies']
+        if (bridge_dependencies.get('g0') != hashes['train-g0'] or
+                bridge_dependencies.get('teacher') != hashes['init-teacher']):
+            raise ValueError('桥的上游权重已变化；请显式导入桥权重重新适配')
         if feedback_round > 1:
             path = self.round_dir(feedback_round-1)/'checkpoints/student_last.pt'
             state = read_checkpoint(path, self.cfg, self.data_version, 'train-student-teacher')
-            if state['step'] != (feedback_round-1)*self.cfg['training']['student_steps']:
+            info = state.get('round_info')
+            end = info['end'] if info else (feedback_round-1)*state['config']['training']['student_steps']
+            if state['step'] != end:
                 raise ValueError('上一轮学生训练必须完成后才能刷新合成缓存')
             states['feedback'], hashes['feedback'] = state, sha256(path)
         return states, hashes
 
+    def generation_version(self, hashes, folder):
+        version = fingerprint(dict(dependencies=hashes, data=self.data_version, config=generation_config(self.cfg)))
+        # Validate old cache provenance before reusing its historical version name.
+        metadata = next((folder/'synthetic').glob('*.json'), None)
+        if metadata is not None:
+            old = json.loads(metadata.read_text(encoding='utf-8'))
+            legacy = fingerprint(dict(dependencies=hashes, data=self.data_version,
+                                      config=scientific_config(old['config'])))
+            saved_version = old['cache_row']['generation_version']
+            if (saved_version == legacy and old['dependencies'] == hashes and
+                    generation_config(old['config']) == generation_config(self.cfg)):
+                return legacy
+        return version
+
     def initialize_teacher(self, resume=False):
         source, digest = self.dependency('warmup-student')
+        if self.cfg['training'].get('teacher_initialization', 'last') == 'best':
+            best = self.run/'checkpoints/warmup_best.pt'
+            source = read_checkpoint(best, self.cfg, self.data_version, 'warmup-student')
+            digest = sha256(best)
         target = self.ckpt('init-teacher')
         if target.is_file():
             read_checkpoint(target, self.cfg, self.data_version, 'init-teacher', {'warmup': digest})
@@ -120,7 +161,7 @@ class Pipeline:
                         self.cfg, self.data_version, {'warmup': digest})
         return dict(teacher=model_fingerprint(teacher))
 
-    def train(self, stage, resume=False, *, feedback_round=1, progress=None):
+    def train(self, stage, resume=False, *, feedback_round=1, progress=None, init_from=None, validate_generator=None):
         self.prepare()
         c, tcfg = self.cfg, self.cfg['training']
         budget_key = {'train-g0': 'g0_steps', 'warmup-student': 'warmup_steps',
@@ -134,8 +175,8 @@ class Pipeline:
             raise ValueError('轮次仅用于学生教师训练')
         round_folder = self.round_dir(feedback_round)
         round_folder.mkdir(exist_ok=True)
-        round_start = (feedback_round-1)*max_steps
-        max_steps += round_start
+        round_budget = max_steps
+        round_start = 0
         device = self.device()
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
@@ -144,7 +185,7 @@ class Pipeline:
         pools, feedback = {}, None
         if stage == 'train-g0':
             models = {'g0': InitialGenerator(c).to(device), 'discriminator': make_discriminator(c).to(device)}
-            pools['paired'] = self.paired
+            pools['paired'] = self.generator_training
             optimizers = {k: torch.optim.Adam(m.parameters(), lr=tcfg['g0_lr' if k == 'g0' else 'discriminator_lr']) for k, m in models.items()}
         elif stage == 'warmup-student':
             models = {'student': SegmentationCore(c).to(device)}
@@ -157,12 +198,12 @@ class Pipeline:
             frozen['g0'] = freeze(load_model(state, 'g0', InitialGenerator(c).to(device)))
             frozen['teacher'] = freeze(load_model(teacher_state, 'teacher', SegmentationCore(c)))
             models = {'bridge': self.bridge_model().to(device)}
-            pools['paired'] = self.paired
+            pools['paired'] = self.generator_training
             optimizers['bridge'] = torch.optim.Adam(models['bridge'].parameters(), lr=tcfg['bridge_lr'])
         else:
             states, hashes = self.generation_dependencies(feedback_round)
             feedback = states.get('feedback')
-            version = fingerprint(dict(dependencies=hashes, data=self.data_version, config=scientific_config(c)))
+            version = self.generation_version(hashes, round_folder)
             if not c['synthesis']['quality_approved']:
                 raise ValueError('请检查G0/SB/GPG实际输出后设置synthesis.quality_approved=true；此人工准入开关不改变训练指纹')
             cache = round_folder/'synthetic/manifest.jsonl'
@@ -191,30 +232,77 @@ class Pipeline:
         use_amp = bool(tcfg['amp'] and device.type == 'cuda')
         scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
         path = round_folder/'checkpoints'/STAGE_PATHS[stage]
+        if init_from is not None:
+            dependencies['initialization'] = sha256(init_from)
         start, ema_steps, best_score = 0, 0, None
+        generator_selection = None
         if path.is_file():
             if not resume:
                 raise ValueError('阶段检查点已存在；使用--resume，不静默覆盖')
             state = read_checkpoint(path, c, self.data_version, stage, dependencies)
             restore_training(state, models, optimizers, schedulers, scaler, samplers)
             start, ema_steps, best_score = state['step'], state['ema_steps'], state['best_score']
+            generator_selection = state.get('generator_selection')
+            info = state.get('round_info')
+            round_start = info['start'] if info else (feedback_round-1)*state['config']['training'][budget_key]
         elif resume:
             raise FileNotFoundError(f'--resume但缺少阶段检查点: {path}')
         elif feedback is not None:
             restore_training(feedback, models, optimizers, schedulers, scaler, samplers)
             start, ema_steps = feedback['step'], feedback['ema_steps']
+            round_start = start
+        elif init_from is not None:
+            provenance = import_weights(init_from, models, c, self.data_version, stage)
+            atomic_json(round_folder/(stage+'.initialization.json'), provenance)
+        max_steps = round_start+round_budget
+        if start > max_steps:
+            raise ValueError('目标步数小于已完成步数，不能缩短已有训练')
+        round_info = dict(index=feedback_round, start=round_start, end=max_steps)
         def next_batch(name, target='pseudo_mask_path'):
             pool = pools[name]
             row = pool[samplers[name].next()]
             return load_sample(row, self.size, device, target=target, flip=bool(torch.rand(())<.5))
+        def generator_reference(batch):
+            if tcfg.get('generator_reference_policy', 'paired') == 'paired':
+                return batch['image']
+            references = [r for r in self.unlabeled if r['subject_id'] != batch['row']['subject_id']
+                          and r['image_sha256'] != batch['row']['image_sha256']
+                          and r['subject_id'] not in set(tcfg.get('generator_holdout_subjects', []))]
+            if not references:
+                raise ValueError('缺少不同训练受试者参考图')
+            index = int(torch.randint(len(references), (1,)))
+            return load_sample(references[index], self.size, device, target='unused')['image']
         all_models = dict(models, **frozen)
         frozen_versions = {k: model_fingerprint(m) for k, m in frozen.items()}
         def save(step, dest=path):
             save_checkpoint(dest, stage, step, all_models, optimizers, schedulers, scaler, samplers,
-                            c, self.data_version, dependencies, ema_steps, best_score)
+                            c, self.data_version, dependencies, ema_steps, best_score, round_info=round_info,
+                            generator_selection=generator_selection)
+        keep_generator = stage in ('train-g0', 'train-bridge') and tcfg.get('keep_generator_checkpoints', False)
+        def validate_generation(step):
+            nonlocal best_score, generator_selection
+            random_state = rng_state()
+            modes = {key: model.training for key, model in all_models.items()}
+            try:
+                result = validate_generator(stage, step, models, frozen)
+            finally:
+                restore_rng(random_state)
+                for key, model in all_models.items():
+                    model.train(modes[key])
+            quality = result.get('quality')
+            if keep_generator and quality is not None and math.isfinite(quality['score']):
+                if best_score is None or quality['score'] > best_score:
+                    best_score = quality['score']
+                    generator_selection = dict(step=step, summary=result['summary'], **quality)
+            return result
         # Save even before the first update: interrupted runs have a deterministic restart point.
         if not path.is_file():
+            if keep_generator and validate_generator is not None:
+                initial = validate_generation(start)
+                atomic_json(round_folder/(stage+'.initial_validation.json'), initial)
             save(start)
+        if keep_generator:
+            retain_generator_checkpoint(path, generator_selection)
         if progress:
             progress(start-round_start, max_steps-round_start)
         for step in range(start, max_steps):
@@ -228,21 +316,39 @@ class Pipeline:
             if stage == 'train-g0':
                 b = next_batch('paired')
                 d, g = models['discriminator'], models['g0']
+                reference = generator_reference(b)
+                real_input = torch.cat([b['image'], b['mask']], 1) if tcfg.get('conditional_discriminator', False) else b['image']
                 with torch.autocast(device_type=device.type, enabled=use_amp):
-                    y, denoise = g(b['mask'], appearance(b['image']), return_denoising=True)
-                    d_loss = .5*((d(b['image'])-1).square().mean()+d(y.detach()).square().mean())
+                    y, denoise = g(b['mask'], appearance(reference), return_denoising=True)
+                    fake_input = torch.cat([y, b['mask']], 1) if tcfg.get('conditional_discriminator', False) else y
+                    real_score, fake_score = d(real_input), d(fake_input.detach())
+                    d_loss = .5*((real_score-1).square().mean()+fake_score.square().mean())
                 scaler.scale(d_loss).backward()
                 d.requires_grad_(False).eval()
                 with torch.autocast(device_type=device.type, enabled=use_amp):
                     rec = ((y-b['image']).abs()*b['valid']).sum()/b['valid'].sum().clamp_min(1)
-                    adv = (d(y)-1).square().mean()
-                    loss = tcfg['g0_reconstruction_weight']*rec+tcfg['g0_adversarial_weight']*adv+tcfg['g0_denoising_weight']*denoise
+                    adv = (d(fake_input)-1).square().mean()
+                    terms = dict(reconstruction=tcfg['g0_reconstruction_weight']*rec,
+                                 adversarial=tcfg['g0_adversarial_weight']*adv,
+                                 denoising=tcfg['g0_denoising_weight']*denoise)
+                    loss = sum(terms.values())
+                gradient_every = tcfg.get('gradient_diagnostics_every', 0)
+                if gradient_every and (step+1) % gradient_every == 0:
+                    log['loss_gradients'] = loss_gradient_diagnostics(g, terms)
                 scaler.scale(loss).backward()
                 d.requires_grad_(True)
-                log.update(reconstruction=float(rec.detach()), adversarial=float(adv.detach()), discriminator=float(d_loss.detach()), denoising=float(denoise.detach()))
+                log.update(reconstruction=float(rec.detach()), adversarial=float(adv.detach()),
+                           discriminator=float(d_loss.detach()), denoising=float(denoise.detach()),
+                           weighted_losses={key: float(value.detach()) for key, value in terms.items()},
+                           discriminator_real_score=float(real_score.detach().mean()),
+                           discriminator_fake_score=float(fake_score.detach().mean()),
+                           g0_lr=optimizers['g0'].param_groups[0]['lr'],
+                           discriminator_lr=optimizers['discriminator'].param_groups[0]['lr'],
+                           condition_id=b['row']['sample_id'])
             elif stage == 'train-bridge':
                 b = next_batch('paired')
                 bc = c['bridge']
+                reference = generator_reference(b)
                 source_seeds, target_seeds = [], []
                 sources, targets = [], []
                 with torch.no_grad():
@@ -250,7 +356,7 @@ class Pipeline:
                         candidate_seed = int(torch.randint(0, 2**31-1, (1,)))
                         rng = torch.Generator(device=device).manual_seed(candidate_seed)
                         noise = torch.randn(b['image'].shape, generator=rng, device=device)
-                        sources.append(frozen['g0'](b['mask'], b['image'], noise))
+                        sources.append(frozen['g0'](b['mask'], reference, noise))
                         source_seeds.append(candidate_seed)
                     for _ in range(bc['target_candidates']):
                         candidate_seed = int(torch.randint(0, 2**31-1, (1,)))
@@ -267,9 +373,14 @@ class Pipeline:
                 x_t = bridge_state(x0, x1, time_t, bc['reference_variance'])
                 with torch.autocast(device_type=device.type, enabled=use_amp):
                     endpoint = models['bridge'].predict_endpoint(x_t, time_t, x0, b['geometry'])
-                    loss = F.mse_loss(endpoint.float(), x1.float())
+                    error = (endpoint.float()-x1.float()).square()
+                    background_weight = tcfg.get('bridge_background_weight', 1.)
+                    weight = b['valid']+(1-b['valid'])*background_weight
+                    loss = (error*weight).sum()/weight.sum().clamp_min(1)
                 scaler.scale(loss).backward()
-                log.update(bridge=float(loss.detach()), ot=ot.diagnostics, condition_id=sid,
+                log.update(bridge=float(loss.detach()), bridge_time=float(time_t.item()),
+                           bridge_fov_mse=float((error.detach()*b['valid']).sum()/b['valid'].sum().clamp_min(1)),
+                           ot=ot.diagnostics, condition_id=sid,
                            pseudo_sha256=b['row']['pseudo_sha256'], source_seeds=source_seeds,
                            target_appearance_seeds=target_seeds, selected_source=i, selected_target=j,
                            g0_fingerprint=frozen_versions['g0'], appearance_strength=.06)
@@ -293,10 +404,11 @@ class Pipeline:
                         loss_u = masked_bce(student.forward_probability(appearance(u['image'], .12)), q, reliable)
                     scaler.scale(weight_u*loss_u).backward()
                     log.update(loss_c=float(loss_c.detach()), loss_u=float(loss_u.detach()), lambda_u=weight_u, **stats)
+            gradient_norms = {}
             for name, optimizer in optimizers.items():
                 scaler.unscale_(optimizer)
                 params = [p for group in optimizer.param_groups for p in group['params']]
-                torch.nn.utils.clip_grad_norm_(params, tcfg['gradient_clip'])
+                gradient_norms[name] = float(torch.nn.utils.clip_grad_norm_(params, tcfg['gradient_clip']))
             # Detect each optimizer's actual skip independently (G0/D can differ).
             finite = {k: all(p.grad is None or bool(torch.isfinite(p.grad).all()) for group in o.param_groups for p in group['params']) for k, o in optimizers.items()}
             if not use_amp and not all(finite.values()):
@@ -312,7 +424,8 @@ class Pipeline:
                 ema_steps += 1
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
-            log.update(optimizer_updated=finite, ema_steps=ema_steps, seconds=time.perf_counter()-tick,
+            log.update(optimizer_updated=finite, gradient_norms_before_clip=gradient_norms,
+                       ema_steps=ema_steps, seconds=time.perf_counter()-tick,
                        peak_memory_bytes=torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else 0)
             if stage in ('warmup-student', 'train-student-teacher') and ((step+1) % tcfg['validate_every'] == 0 or step+1 == max_steps):
                 from training.evaluation import validate_student
@@ -322,10 +435,18 @@ class Pipeline:
                     best_score = score
                     if stage == 'train-student-teacher':
                         save(step+1, round_folder/'checkpoints/student_best.pt')
+                    else:
+                        save(step+1, round_folder/'checkpoints/warmup_best.pt')
+            if (validate_generator is not None and stage in ('train-g0', 'train-bridge') and
+                    ((step+1) % tcfg['validate_every'] == 0 or step+1 == max_steps)):
+                log['generator_validation'] = validate_generation(step+1)
             with (round_folder/'training.jsonl').open('a', encoding='utf-8') as f:
                 f.write(json.dumps(log, ensure_ascii=False)+'\n')
-            if (step+1) % tcfg['checkpoint_every'] == 0 or step+1 == max_steps:
+            if ((step+1) % tcfg['checkpoint_every'] == 0 or step+1 == max_steps or
+                    (keep_generator and 'generator_validation' in log)):
                 save(step+1)
+                if keep_generator:
+                    retain_generator_checkpoint(path, generator_selection)
             if progress:
                 progress(step+1-round_start, max_steps-round_start,
                          peak_memory_bytes=log['peak_memory_bytes'],
@@ -338,7 +459,7 @@ class Pipeline:
             raise ValueError('没有accepted训练伪标签')
         device = self.device()
         states, hashes = self.generation_dependencies(feedback_round)
-        version = fingerprint(dict(dependencies=hashes, data=self.data_version, config=scientific_config(self.cfg)))
+        version = self.generation_version(hashes, self.round_dir(feedback_round))
         g0 = freeze(load_model(states['train-g0'], 'g0', InitialGenerator(self.cfg).to(device)))
         bridge = freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model().to(device)))
         teacher_state = states.get('feedback', states['init-teacher'])

@@ -38,26 +38,30 @@ def duration(seconds):
 
 
 class Progress:
-    def __init__(self, plan):
+    def __init__(self, plan, scope='全程', on_update=None):
         self.plan = dict(plan)
+        self.scope = scope
         self.rates = {}
         self.completed = set()
+        self.on_update = on_update
 
     def report(self, name):
         start = time.monotonic()
-        last_print, measured, last_done = start, 0, None
+        last_print, measured, last_done, last_tick, measured_seconds = start, 0, None, start, 0.
         message(f'开始 {name}')
 
         def advance(done, total, *, reused=False, peak_memory_bytes=0, validation_dice=None):
-            nonlocal last_print, measured, last_done
+            nonlocal last_print, measured, last_done, last_tick, measured_seconds
+            tick = time.monotonic()
             if last_done is not None and not reused:
                 measured += max(0, done-last_done)
+                measured_seconds += tick-last_tick
             last_done = done
-            tick = time.monotonic()
-            if done not in (1, total) and tick-last_print < 20 and validation_dice is None:
+            last_tick = tick
+            if done not in (0, 1, total) and tick-last_print < 20 and validation_dice is None:
                 return
             current_estimate = self.plan[name][1]
-            rate = (tick-start)/measured if measured >= 5 else current_estimate
+            rate = measured_seconds/measured if measured >= 5 else current_estimate
             if measured >= 5:
                 self.rates[name] = rate
             last_print = tick
@@ -66,15 +70,23 @@ class Progress:
             total_remaining = remaining
             for phase in pending:
                 count, initial_rate = self.plan[phase]
-                similar = name.startswith('合成') and phase.startswith('合成')
-                total_remaining += count*self.rates.get(phase, rate if similar else initial_rate)
+                family = phase.split('第', 1)[0]
+                measured_rate = next((value for label, value in self.rates.items()
+                                      if label.split('第', 1)[0] == family), initial_rate)
+                total_remaining += count*self.rates.get(phase, measured_rate)
             finish = datetime.now(LOCAL_TIME)+timedelta(seconds=total_remaining)
+            if self.on_update:
+                self.on_update(dict(phase=name, done=done, total=total,
+                    percent=round(100*done/max(total, 1), 2),
+                    remaining_seconds=round(total_remaining), estimated_finish=finish.isoformat(),
+                    time=datetime.now(LOCAL_TIME).isoformat()))
             detail = f'，显存峰值 {peak_memory_bytes/1024**3:.2f} GiB' if peak_memory_bytes else ''
             if validation_dice is not None:
                 detail += f'，验证 Dice {validation_dice:.4f}'
-            message(f'{name} {done}/{total}，本阶段约剩 {duration(remaining)}，'
-                    f'全程预计 {finish:%m-%d %H:%M} 结束（随实测更新）{detail}')
+            message(f'{name} {done}/{total}（{done/max(total, 1):.1%}），本阶段约剩 {duration(remaining)}，'
+                    f'{self.scope}预计 {finish:%m-%d %H:%M} 结束（随实测更新）{detail}')
 
+        advance(0, self.plan[name][0])
         return advance
 
     def finish(self, name):

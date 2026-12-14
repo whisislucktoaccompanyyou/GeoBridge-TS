@@ -520,4 +520,8 @@ Copy-Item -LiteralPath 'config/geobridge_ts.example.toml' -Destination 'config/g
 
 然后在新生成的主配置中填写服务器路径、密钥、设备和训练预算。已有主配置时不要用模板覆盖。程序实际运行仍使用 `geobridge_ts.toml`，不会自动读取example覆盖你的配置。
 
-直接上传自己的服务器时，可以单独安全传输真实配置，与代码放在同一个config目录下。`.gitignore`不限制普通文件上传。`runs/`、Python字节码和测试缓存也不作为源代码提交。
+直接上传自己的服务器时，可以单独安全传输真实配置，与代码放在同一个config目录下。`.gitignore`不限制普通文件上传。
+
+Git 保留源代码、训练方案、配置模板、提示词和测试夹具。`manifests/` 中生成或填写的本地数据清单、`runs/`、`实验结果汇总/`、根目录的 `outputs/`、`results/`、`checkpoints/`、`logs/`，以及模型权重、运行日志、SQLite 任务账本、Python 缓存和本地虚拟环境均已忽略。实验图像、指标表和报告放在上述实验输出目录内；不按 PNG、CSV、JSON 等通用扩展名整体忽略，以便保留测试夹具等必要资源。本地清单和实验产物需另行备份或传输，首次检出后按数据准备步骤重建清单。
+
+`.gitignore` 只影响未跟踪文件。此前已跟踪的生成清单和日志已通过 `git rm --cached` 移出索引，本地文件保留；本次提交中会显示这些文件的删除记录，提交后不再跟踪。

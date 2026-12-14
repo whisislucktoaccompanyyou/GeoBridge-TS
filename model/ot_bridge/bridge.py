@@ -79,12 +79,21 @@ def endpoint_to_drift(endpoint, state, t, delta):
     return (endpoint-state)/(1-t[:, None, None, None]).clamp_min(delta)
 
 
-def sample_bridge(network, x0, geometry, mask, valid, label_weight, teacher, bridge_cfg, gpg_cfg, generator=None):
+def sample_bridge(network, x0, geometry, mask, valid, label_weight, teacher, bridge_cfg, gpg_cfg, generator=None,
+                  *, observer=None, noise_path=None):
     """Inference intentionally has no x1/target-photo argument. No inference_mode around GPG."""
     from model.ot_bridge.gpg import gpg_correct
     state = x0.detach().clone()
     delta, count = bridge_cfg['delta'], bridge_cfg['sampling_steps']
     dt = (1-delta)/count
+    sampler = bridge_cfg.get('sampler', 'euler')
+    if sampler not in ('euler', 'brownian'):
+        raise ValueError('桥采样器必须为 euler 或 brownian')
+    enabled = gpg_cfg.get('enabled', True)
+    times = gpg_cfg.get('times')
+    correction_steps = {min(count-1, round(t/dt)) for t in times} if times is not None else None
+    if noise_path is not None and len(noise_path) != count:
+        raise ValueError('布朗增量数量与采样步数不匹配')
     records = []
     for k in range(count):
         time = k*dt
@@ -92,16 +101,30 @@ def sample_bridge(network, x0, geometry, mask, valid, label_weight, teacher, bri
         with torch.no_grad():
             endpoint = network.predict_endpoint(state, t, x0, geometry)
         drift = endpoint_to_drift(endpoint, state, t, delta)
-        if (k+1) % gpg_cfg['every'] == 0:
+        correct_now = k in correction_steps if correction_steps is not None else (k+1) % gpg_cfg['every'] == 0
+        corrected = endpoint
+        if enabled and correct_now:
             corrected, diag = gpg_correct(endpoint, teacher, mask, geometry, valid*label_weight, gpg_cfg)
             drift = drift+gpg_cfg['kappa_max']*time*(corrected-endpoint)/max(1-time, delta)
             records.append(dict(step=k, time=time, **diag))
+        if observer is not None:
+            observer(k, time, state.detach(), endpoint.detach(), corrected.detach())
         with torch.no_grad():
-            noise = torch.randn(state.shape, device=state.device, dtype=state.dtype, generator=generator)
-            state = state+dt*drift+math.sqrt(bridge_cfg['reference_variance']*dt)*noise
+            noise = (torch.randn(state.shape, device=state.device, dtype=state.dtype, generator=generator)
+                     if noise_path is None else noise_path[k].to(state))
+            variance = bridge_cfg['reference_variance']*dt
+            if sampler == 'brownian':
+                # Exact conditional Brownian step with the predicted endpoint held fixed.
+                # The learned endpoint approximation still needs generation validation.
+                variance *= max(1-time-dt, 0)/(1-time)
+            state = state+dt*drift+math.sqrt(variance)*noise
     with torch.no_grad():
         t = state.new_full((len(state),), 1-delta)
         endpoint = network.predict_endpoint(state, t, x0, geometry)
-    final, diag = gpg_correct(endpoint, teacher, mask, geometry, valid*label_weight, gpg_cfg)
-    records.append(dict(step=count, time=1-delta, final=True, **diag))
+    final = endpoint
+    if enabled:
+        final, diag = gpg_correct(endpoint, teacher, mask, geometry, valid*label_weight, gpg_cfg)
+        records.append(dict(step=count, time=1-delta, final=True, **diag))
+    if observer is not None:
+        observer(count, 1-delta, state.detach(), endpoint.detach(), final.detach())
     return final.detach(), records

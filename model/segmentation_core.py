@@ -77,9 +77,9 @@ class InitialGenerator(nn.Module):
 
 def make_discriminator(cfg):
     if cfg['model']['backend'] == 'tiny':
-        return TinyCore()
+        return TinyCore(inputs=2 if cfg['training'].get('conditional_discriminator', False) else 1)
     from model.legacy.discriminators import NLayerDiscriminator
-    return NLayerDiscriminator(1)
+    return NLayerDiscriminator(2 if cfg['training'].get('conditional_discriminator', False) else 1)
 
 
 def freeze(model):

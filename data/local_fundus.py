@@ -18,16 +18,24 @@ OUTSIDE_TOLERANCE = .02
 FRAME = 'exif_transposed_original'
 
 
-def kaggle_images(root):
+def kaggle_images(root, parts=('part_01', 'part_02', 'part_03')):
+    root = Path(root)
     images = []
-    for part in ('part_01', 'part_02', 'part_03'):
-        image_dir, vessel_dir = root/part, root/(part+'_分割')
-        if not image_dir.is_dir() or not vessel_dir.is_dir():
-            raise FileNotFoundError(f'找不到 Kaggle 批次目录 {image_dir} 或 {vessel_dir}')
+    for part in parts:
+        image_dir = root/part
+        candidates = [root/(part+suffix) for suffix in ('_分割', '_分割_')]
+        directories = [path for path in candidates if path.is_dir()]
+        if not image_dir.is_dir() or not directories:
+            raise FileNotFoundError(f'找不到 Kaggle 原图或分割目录 {image_dir}')
+        if len(directories) != 1:
+            raise ValueError(f'{part} 有多个分割目录，请保留唯一的数据来源')
+        vessel_dir = directories[0]
         photos = sorted(image_dir.glob('*.jpeg'))
         if not photos:
             raise ValueError(f'{image_dir} 没有 JPEG 原图')
         images.extend((p, vessel_dir/(p.stem+'_vessel_mask.png')) for p in photos)
+    if len({image.stem for image, _ in images}) != len(images):
+        raise ValueError('Kaggle 批次中有重复的原图标识')
     return images
 
 
