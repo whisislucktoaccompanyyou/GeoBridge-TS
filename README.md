@@ -536,3 +536,54 @@ Copy-Item -LiteralPath 'config/geobridge_ts.example.toml' -Destination 'config/g
 Git 保留源代码、训练方案、配置模板、提示词和测试夹具。`manifests/` 中生成或填写的本地数据清单、`runs/`、`实验结果汇总/`、根目录的 `outputs/`、`results/`、`checkpoints/`、`logs/`，以及模型权重、运行日志、SQLite 任务账本、Python 缓存和本地虚拟环境均已忽略。实验图像、指标表和报告放在上述实验输出目录内；不按 PNG、CSV、JSON 等通用扩展名整体忽略，以便保留测试夹具等必要资源。本地清单和实验产物需另行备份或传输，首次检出后按数据准备步骤重建清单。
 
 `.gitignore` 只影响未跟踪文件。此前已跟踪的生成清单和日志已通过 `git rm --cached` 移出索引，本地文件保留；本次提交中会显示这些文件的删除记录，提交后不再跟踪。
+
+## 8k 的 2-B 双方法后台实验
+
+```bash
+bash scripts/start_8k_2b_comparison.sh
+bash scripts/status_8k_2b_comparison.sh
+# 每 20 秒刷新阶段、百分比、预计剩余时间和北京时间的预计结束时间
+watch -n 20 bash scripts/status_8k_2b_comparison.sh
+```
+
+默认从 `runs/geobridge_ts/joint_8k_20261214` 的已完成权重开始，G0 采用总览图 2-B 的设置：条件判别器、不同受试者参考、判别器学习率 2.5e-5，重置优化器追加 1500 步，每 250 步选择结构代理评分候选。固定监控受试者排除在本次 G0 更新之外。新 G0 直接生成，不接桥网络和 GPG；两组共用这份 G0。
+
+严格 2-B 组不更新分割模型，导出固定原教师在全部合成图上的预测及伪标签结构 Dice；其真实测试结果来自原 8k 的最终候选学生。学生续训组从同一原学生权重开始，以新合成图执行两轮 A/C/U，每轮追加 4000 步，并分别导出原有 DRIVE/STARE 留出测试集的逐图预测、Dice 和五联图。合成结构 Dice 与真实测试 Dice 在报告中分别标注。
+
+两组结果自动写入 `实验结果汇总/2026-12-15_8k_2B双方法对照/`，包括全部合成图、两组分割图、逐图 Dice CSV、对照图及结果说明。运行状态、日志、独立检查点和代码快照放在 `runs/geobridge_ts/joint_8k_2b_compare_20261215/`。重复执行相同启动命令可恢复中断的运行；完成的实验不会重新训练。
+
+默认使用物理 GPU 0；可通过 `GEOBRIDGE_GPU`、`GEOBRIDGE_PYTHON`、`GEOBRIDGE_SOURCE_RUN`、`GEOBRIDGE_RUN_DIR`、`GEOBRIDGE_RESULTS_DIR`、`GEOBRIDGE_SESSION` 修改启动环境，或向启动脚本传入 `--g0-steps`、`--student-steps` 等参数。`--check-only` 只做预检。`synthesis.generator = "g0"` 是这一独立实验使用的合成模式，原流程默认仍使用桥网络。
+
+实验结束后还会生成 `8k_2B_合成与分割方法对照.jpg` 和 `8k_2B_真实测试集方法对照.jpg`。顶部标明方法和均值，每行标明病例和逐图 Dice，并附对应数值 CSV。合成总览采用固定 16 个诊断病例、同一参考和种子，对展示 PNG 在 CPU 上重新计算结构 Dice；真实测试总览直接读取原尺寸评估的 `metrics.csv`。运行中可执行 `python scripts/render_8k_2b_overview.py --follow`，已有阶段立即生成，未完成阶段显示占位，训练结束后自动补齐。
+
+## 8K 学生端 S0/S1/S2 公平对照
+
+```bash
+cd /mnt/diskb5/ruining_private/Sunennan/伪标签转回医学图像/GeoBridge-TS
+bash scripts/start_student_ablation.sh
+# 每10秒刷新进度、速度和北京时间预计结束时间
+watch -n 10 bash scripts/status_student_ablation.sh
+# 连续查看日志；Ctrl+C只退出查看，不停止后台训练
+tail -n 30 -f runs/geobridge_ts/student_ablation_8k_20261215/console.log
+```
+
+本入口依次运行 S0（A=1）、S1（A=1/C=0.5）、S2（A=1/C=0.5/U最高0.1），各2,000步，共6,000次更新。三组统一从14号8K的 `checkpoints/warmup_best.pt` 开始，优化器重置；S2的EMA教师也由该学生初始化，U沿用1,500步渐增。复用15号第250步G0已经生成的7,714张缓存，桥和GPG关闭，不重新训练生成器或生成合成图。
+
+A/C/U采样器使用独立随机数流，翻转由种子、分支和步数确定；每步日志记录样本ID和翻转参数。S0跳过C/U，S1跳过U。初始化与每250步均在原有独立验证集上评估，在原尺寸FOV内计算逐图等权Dice；第0步参与最佳选择。每组记录DRIVE/STARE的Dice、Recall、Precision、clDice和FPR。本次不评估测试集。
+
+启动前的估时参考已有A/C/U训练速度，未运行组显示“暂估”；每组完成至少10步后按最近100步实测速率更新，并计入后续验证和检查点开销。数据核验时间另计，硬件负载变化会改变估时。每25步和每次验证更新进度；核验过程中也会输出进度。进程意外退出时，状态脚本会提醒检查日志。
+
+输出在 `runs/geobridge_ts/student_ablation_8k_20261215/`：`comparison.csv` 和 `结果说明.md` 为三组结果；每组有 `training.jsonl`、`validation.jsonl`、`baseline.json`、`student_best.pt` 和 `student_last.pt`。包含完整来源指纹和实现快照。重复原启动命令自动从最近检查点恢复优化器、采样器与随机数，完成组直接复用；参数、数据或实现变化需使用新的运行目录。
+
+```bash
+# 只检查入口与来源，完整数据哈希在正式运行准备阶段核验
+bash scripts/start_student_ablation.sh --check-only
+# 切换物理GPU；改科学参数时同时指定独立目录
+GEOBRIDGE_GPU=1 GEOBRIDGE_RUN_DIR=/path/to/new_run bash scripts/start_student_ablation.sh
+# 自定义目录的进度查看
+bash scripts/status_student_ablation.sh /path/to/new_run
+```
+
+可设置 `GEOBRIDGE_PYTHON`、`GEOBRIDGE_SOURCE_RUN`、`GEOBRIDGE_CACHE_RUN`、`GEOBRIDGE_RUN_DIR`、`GEOBRIDGE_SESSION`；也可传入 `--source-run`、`--cache-run`、`--run-dir`、`--steps`、`--validate-every`、`--log-every`。默认物理GPU 0，单个后台会话防止重复启动。
+
+2026-12-15 数值恢复修复：旧入口遇到一次AMP梯度溢出就退出。修复后会降低GradScaler缩放倍数，恢复该次前向前的模型缓冲和随机数，用同一批样本重试；只有成功更新才推进优化器、EMA和步数，持续失败会尝试FP32并最终明确报错。重试诊断保存在各组 `numerical_events.jsonl`，包含损失、样本和缩放倍数；正常训练日志记录 `amp_retries`、`amp_scale`、`fp32_fallback`。旧实验首次应用此修复使用 `bash scripts/start_student_ablation.sh --resume-numerical-fix`，会保留原实验身份与完成组，另存修复记录 `numerical_repair.json` 和修复源码；科学参数变化仍禁止在原目录续跑。登记后可继续使用普通启动命令。检查点之后重放前的日志保存在各组 `training.jsonl.before_resume`。

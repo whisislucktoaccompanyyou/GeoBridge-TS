@@ -49,6 +49,8 @@ def load_config(path):
 
 
 def validate_local(c):
+    if c.get('synthesis', {}).get('generator', 'bridge') not in ('bridge', 'g0'):
+        raise ValueError('合成生成器需要 bridge 或 g0')
     if c['data']['image_size'] < 16 or c['data']['image_size'] % 8:
         raise ValueError('data.image_size 必须 >=16 且可被8整除')
     if c['training']['batch_size'] != 1 or c['training']['num_workers'] != 0:
@@ -175,6 +177,9 @@ def checkpoint_config(cfg, stage):
 
 
 def generation_config(cfg):
-    return dict(model=cfg['model'], data=cfg['data'], bridge=cfg['bridge'], gpg=cfg['gpg'],
+    result = dict(model=cfg['model'], data=cfg['data'], bridge=cfg['bridge'], gpg=cfg['gpg'],
                 seed=cfg['synthesis']['seed'], reference_policy=cfg['synthesis']['reference_policy'],
                 mock=cfg.get('mock', False))
+    if cfg['synthesis'].get('generator', 'bridge') == 'g0':
+        result['generator'] = 'g0'
+    return result

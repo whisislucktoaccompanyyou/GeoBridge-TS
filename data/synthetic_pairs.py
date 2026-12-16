@@ -3,7 +3,7 @@ from pathlib import Path
 from configuration import fingerprint, sha256
 
 
-def read_synthetic_pairs(path, pseudo_rows, expected_version, allow_mock=False):
+def read_synthetic_pairs(path, pseudo_rows, expected_version, allow_mock=False, progress=None):
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError('缺少完整B合成缓存；先执行synthesize-cache')
@@ -28,6 +28,8 @@ def read_synthetic_pairs(path, pseudo_rows, expected_version, allow_mock=False):
             raise ValueError('生成元数据指纹变化')
         if r['split'] != 'train':
             raise ValueError('合成缓存只能属于训练集')
+        if progress:
+            progress(len(seen), len(rows))
     if set(targets) != {r['source_sample_id'] for r in rows}:
         raise ValueError('缓存尚未覆盖全部accepted条件')
     return rows
