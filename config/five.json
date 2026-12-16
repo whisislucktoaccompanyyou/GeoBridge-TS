@@ -1,0 +1,96 @@
+{
+  "seed": 2026,
+  "model": {
+    "backend": "legacy",
+    "inner_channels": 64,
+    "channel_mults": [
+      1,
+      1,
+      2,
+      2,
+      4,
+      4
+    ],
+    "attention_resolutions": [
+      16
+    ],
+    "res_blocks": 2,
+    "bridge_channels": 32,
+    "bridge_mults": [
+      1,
+      2,
+      4,
+      4
+    ],
+    "diffusion_steps": 2000,
+    "beta_start": 1e-06,
+    "beta_end": 0.01,
+    "g0_timestep": 1999
+  },
+  "data": {
+    "image_size": 256,
+    "require_fov": true,
+    "allow_mock": false,
+    "unlabeled_only": true
+  },
+  "training": {
+    "device": "cuda:0",
+    "batch_size": 1,
+    "num_workers": 0,
+    "amp": false,
+    "checkpoint_every": 250,
+    "validate_every": 250,
+    "gradient_clip": 5.0,
+    "g0_steps": 8000,
+    "warmup_steps": 900,
+    "bridge_steps": 8000,
+    "student_steps": 7714,
+    "g0_lr": 0.0001,
+    "discriminator_lr": 0.0001,
+    "warmup_lr": 0.0001,
+    "bridge_lr": 0.0001,
+    "student_lr": 0.0001,
+    "g0_reconstruction_weight": 1.0,
+    "g0_adversarial_weight": 0.1,
+    "g0_denoising_weight": 1.0,
+    "lambda_a": 1.0,
+    "lambda_c": 0.5,
+    "lambda_u": 0.1,
+    "u_ramp_steps": 1500,
+    "ema_decay": 0.99,
+    "weak_predictions": 3,
+    "confidence_threshold": 0.9,
+    "uncertainty_threshold": 0.01,
+    "teacher_initialization": "best",
+    "consistency_source": "Y"
+  },
+  "bridge": {
+    "reference_variance": 0.01,
+    "cost_reduction": "sum",
+    "source_candidates": 2,
+    "target_candidates": 2,
+    "sinkhorn_tolerance": 1e-06,
+    "sinkhorn_max_iterations": 10000,
+    "delta": 0.001,
+    "sampling_steps": 10
+  },
+  "gpg": {
+    "every": 5,
+    "iterations": 1,
+    "learning_rate": 0.1,
+    "max_pixel_change": 0.03,
+    "prox_weight": 1.0,
+    "mask_weight": 1.0,
+    "boundary_weight": 0.1,
+    "kappa_max": 1.0
+  },
+  "synthesis": {
+    "seed": 2026,
+    "reference_policy": "different_training_subject",
+    "quality_approved": true
+  },
+  "evaluation": {
+    "threshold": 0.5,
+    "checkpoint": "last.pt"
+  }
+}

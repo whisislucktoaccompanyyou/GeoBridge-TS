@@ -111,10 +111,11 @@ class Pipeline:
 
     def generation_dependencies(self, feedback_round=1):
         states, hashes = {}, {}
-        for stage in ('train-g0', 'train-bridge', 'init-teacher'):
+        stages = ('train-g0', 'init-teacher') if self.cfg['synthesis'].get('generator') == 'g0' else ('train-g0', 'train-bridge', 'init-teacher')
+        for stage in stages:
             states[stage], hashes[stage] = self.dependency(stage)
-        bridge_dependencies = states['train-bridge']['dependencies']
-        if (bridge_dependencies.get('g0') != hashes['train-g0'] or
+        bridge_dependencies = states.get('train-bridge', {}).get('dependencies', {})
+        if 'train-bridge' in states and (bridge_dependencies.get('g0') != hashes['train-g0'] or
                 bridge_dependencies.get('teacher') != hashes['init-teacher']):
             raise ValueError('桥的上游权重已变化；请显式导入桥权重重新适配')
         if feedback_round > 1:
@@ -212,7 +213,8 @@ class Pipeline:
             models['student'] = load_model(states['init-teacher'], 'student', SegmentationCore(c).to(device))
             models['teacher'] = freeze(load_model(states['init-teacher'], 'teacher', SegmentationCore(c).to(device)))
             frozen['g0'] = freeze(load_model(states['train-g0'], 'g0', InitialGenerator(c)))
-            frozen['bridge'] = freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model()))
+            if 'train-bridge' in states:
+                frozen['bridge'] = freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model()))
             pools = dict(labeled=self.labeled, synthetic=synthetic, unlabeled=self.unlabeled)
             optimizers['student'] = torch.optim.Adam(models['student'].parameters(), lr=tcfg['student_lr'])
         assert_independent(*models.values(), *frozen.values())
@@ -461,11 +463,15 @@ class Pipeline:
         states, hashes = self.generation_dependencies(feedback_round)
         version = self.generation_version(hashes, self.round_dir(feedback_round))
         g0 = freeze(load_model(states['train-g0'], 'g0', InitialGenerator(self.cfg).to(device)))
-        bridge = freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model().to(device)))
+        bridge = (freeze(load_model(states['train-bridge'], 'bridge', self.bridge_model().to(device)))
+                  if 'train-bridge' in states else None)
         teacher_state = states.get('feedback', states['init-teacher'])
         teacher = freeze(load_model(teacher_state, 'teacher', SegmentationCore(self.cfg).to(device)))
-        assert_independent(g0, bridge, teacher)
-        frozen_versions = {'g0': model_fingerprint(g0), 'bridge': model_fingerprint(bridge), 'teacher': model_fingerprint(teacher)}
+        models = dict(g0=g0, teacher=teacher)
+        if bridge is not None:
+            models['bridge'] = bridge
+        assert_independent(*models.values())
+        frozen_versions = {name: model_fingerprint(model) for name, model in models.items()}
         folder = self.round_dir(feedback_round)/'synthetic'
         folder.mkdir(parents=True, exist_ok=True)
         path = folder/'manifest.jsonl'
@@ -507,8 +513,11 @@ class Pipeline:
                 noise = torch.randn(reference.shape, device=device, generator=generator)
                 x0 = g0(batch['mask'], reference, noise)
             start = time.perf_counter()
-            y, gpg_log = sample_bridge(bridge, x0, batch['geometry'], batch['mask'], batch['valid'], batch['weight'], teacher,
-                                       self.cfg['bridge'], self.cfg['gpg'], generator)
+            if bridge is None:
+                y, gpg_log = x0.detach(), []
+            else:
+                y, gpg_log = sample_bridge(bridge, x0, batch['geometry'], batch['mask'], batch['valid'], batch['weight'], teacher,
+                                           self.cfg['bridge'], self.cfg['gpg'], generator)
             if not torch.isfinite(y).all():
                 raise RuntimeError(f'合成图出现非有限像素: {sid}')
             y = torch.where(batch['valid'] > 0, y, -torch.ones_like(y))
