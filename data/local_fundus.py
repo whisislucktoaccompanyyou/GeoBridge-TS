@@ -97,7 +97,7 @@ def kaggle_row(item, run, quality):
     return row, accepted, entry
 
 
-def drive_rows(root, seed):
+def drive_rows(root, seed, *, inspect_manual=True):
     paths = sorted((root/'images').glob('*_training.tif'))
     if len(paths) != 20:
         raise ValueError(f'需要 DRIVE 官方训练集的 20 张完整原图，实际找到 {len(paths)} 张')
@@ -109,10 +109,14 @@ def drive_rows(root, seed):
     for index, path in enumerate(paths):
         sid = path.stem.split('_')[0]
         manual, fov = root/'1st_manual'/f'{sid}_manual1.gif', root/'mask'/f'{sid}_training_mask.gif'
-        with Image.open(path) as im, Image.open(manual) as m, Image.open(fov) as v:
+        with Image.open(path) as im, Image.open(fov) as v:
             width, height = ImageOps.exif_transpose(im).size
-            if m.size != (width, height) or v.size != (width, height):
+            if v.size != (width, height):
                 raise ValueError(f'DRIVE {sid} 的原图、人工掩膜和 FOV 尺寸不一致')
+        if inspect_manual:
+            with Image.open(manual) as m:
+                if m.size != (width, height):
+                    raise ValueError(f'DRIVE {sid} 的原图、人工掩膜和 FOV 尺寸不一致')
         rows.append(dict(sample_id='drive_'+sid, subject_id='drive_'+sid, split=splits[index],
                          image_path=str(path), width=width, height=height, image_sha256=sha256(path),
                          coordinate_frame=FRAME, gt_mask_path=str(manual), annotation_source='DRIVE_1st_manual',

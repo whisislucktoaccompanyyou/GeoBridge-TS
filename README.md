@@ -1,5 +1,16 @@
 # GeoBridge-TS
 
+## DRIVE 与 STARE 双向 RGB 分割
+
+参阅 [服务器交接文档](docs/七种分割方法_服务器交接.md) 和 [双向实验结果表](docs/七种分割方法_双向实验结果.xlsx)。服务器运行成功后，结果目录会自动生成 `method_suite_results.xlsx`。
+
+七种新方法、纯人工基线和五个消融统一使用 [方法套件说明](docs/method_suite.md) 中的入口。
+在 Linux 上先运行 `bash scripts/start_method_suite.sh --smoke` 即可检查完整流程。
+正式实验请复制 [配置模板](config/method_suite.example.toml) 为 `config/method_suite.local.toml`，填写真实数据路径，再运行 `bash scripts/start_method_suite.sh --check-only`。
+该套件只读取原图、人工标注和指定的离线伪标签，独立于下方历史 ABC 流程。
+
+## 历史 ABC 流程
+
 依据本目录的《MEDIA_CDARL_大模型伪标签驱动ABC训练方案_v1.md》实现一套系统：中转站离线分割 → 伪标签质检 → 原 B 初始生成器 G0 → 同条件熵正则 OT / 布朗桥终点回归 → GPG → 缓存合成图 → 同一学生的 A/C/U 训练和单 EMA 教师。最终只部署学生。
 
 代码全部位于本目录，可单独复制到 Linux GPU 服务器；不依赖相邻 MEDIA_CDARL 目录。原项目文件没有修改。复用模块及许可证见 [THIRD_PARTY.md](THIRD_PARTY.md)。这里实现的是方案定义的数值桥近似，不是对论文全部求解器的精确复现。

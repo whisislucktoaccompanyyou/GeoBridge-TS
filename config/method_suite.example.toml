@@ -1,0 +1,51 @@
+# 复制为 method_suite.local.toml。相对路径以 TOML 所在位置为基准。
+[paths]
+drive_root = ""
+stare_images = ""
+stare_masks = ""
+kaggle_root = ""
+# 可选，原项目的 input.jsonl 与 accepted.jsonl。清单内相对路径以 kaggle_root 为基准。
+kaggle_input_manifest = ""
+kaggle_pseudo_manifest = ""
+output_dir = "../runs/method_suite"
+
+[data]
+split_seed = 2026
+full_image_size = 512
+patch_size = 256
+patch_overlap = 0.5
+near_duplicate_distance = 4
+kaggle_parts = ["part_01", "part_02", "part_03", "part_04", "part_05", "part_06", "part_07", "part_08"]
+
+[quality]
+min_foreground_fraction = 0.001
+max_foreground_fraction = 0.45
+max_components = 10000
+
+[training]
+# 每次更新每条活跃分支取一张。默认 50 × 160 个人工训练步。
+epochs = 50
+steps_per_epoch = 160
+learning_rate = 0.0003
+weight_decay = 0.00001
+checkpoint_every_steps = 100
+ema_enabled = true
+ema_decay = 0.99
+# 每个预训练 epoch 无放回遍历一次经审计的对应数据池。
+pseudo_pretrain_epochs = 1
+self_supervised_epochs = 1
+ssl_noise_std = 0.08
+gamma_range = [0.7, 1.5]
+style_strength = 0.35
+pseudo_loss_weight = 0.5
+structure_loss_weight = 0.2
+structure_min_pixels = 8
+structure_distance_radius = 8.0
+
+[model]
+base_channels = 32
+depth = 4
+# 空路径会明确警告并记录 W-Net 随机初始化。非空且不可用则报错退出。
+wnet_pretrained_weights = ""
+# 可选，仅允许与本轮 Kaggle 审计池、RGB U-Net 结构和输入尺寸相符的预训练权重。
+e1_weights = ""

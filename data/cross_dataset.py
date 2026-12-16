@@ -9,7 +9,7 @@ from data.local_fundus import FRAME, FOV_METHOD, drive_rows, estimate_fov
 from pseudo_labels.quality import save_png
 
 
-def stare_rows(images, masks, run):
+def stare_rows(images, masks, run, *, inspect_manual=True):
     paths = sorted(Path(masks).glob('*.ah.ppm'))
     if len(paths) != 20:
         raise ValueError(f'STARE AH 标注应为 20 张，实际 {len(paths)}')
@@ -17,10 +17,12 @@ def stare_rows(images, masks, run):
     for mask in paths:
         sid = mask.name.removesuffix('.ah.ppm')
         photo = Path(images)/(sid+'.ppm')
-        with Image.open(photo) as image, Image.open(mask) as manual:
+        with Image.open(photo) as image:
             rgb = ImageOps.exif_transpose(image).convert('RGB')
-            if rgb.size != manual.size:
-                raise ValueError(f'STARE {sid} 原图与人工标注尺寸不匹配')
+            if inspect_manual:
+                with Image.open(mask) as manual:
+                    if rgb.size != manual.size:
+                        raise ValueError(f'STARE {sid} 原图与人工标注尺寸不匹配')
             width, height = rgb.size
             fov = Path(run)/'stare_fov'/(sid+'.png')
             save_png(fov, estimate_fov(rgb))

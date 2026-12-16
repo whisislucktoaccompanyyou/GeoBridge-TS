@@ -14,16 +14,25 @@ def seed_everything(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def rng_state():
+def rng_state(device=None):
+    if device is not None:
+        device = torch.device(device)
+        # Per-task checkpoints remain portable across CUDA_VISIBLE_DEVICES mappings.
+        cuda = [torch.cuda.get_rng_state(device)] if device.type == 'cuda' else []
+    else:
+        cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
     return dict(python=random.getstate(), numpy=np.random.get_state(), torch=torch.get_rng_state(),
-                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [])
+                cuda=cuda)
 
 
-def restore_rng(state):
+def restore_rng(state, device=None):
     random.setstate(state['python'])
     np.random.set_state(state['numpy'])
     torch.set_rng_state(state['torch'].cpu())
-    if state['cuda'] and torch.cuda.is_available():
+    if device is not None:
+        if state['cuda'] and torch.device(device).type == 'cuda':
+            torch.cuda.set_rng_state(state['cuda'][0].cpu(), device)
+    elif state['cuda'] and torch.cuda.is_available():
         torch.cuda.set_rng_state_all([s.cpu() for s in state['cuda']])
 
 

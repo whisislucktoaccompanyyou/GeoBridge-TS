@@ -164,12 +164,16 @@ def run(args):
     folder = args.run_dir.resolve()
     with RunLock(folder/'training.lock'):
         status_path = folder/'status.json'
+        previous_threads = torch.get_num_threads()
         try:
             execute(args, old, cfg, proposed_plan, status_path)
         except BaseException as error:
             atomic_json(status_path, dict(state='failed', error=str(error),
                                          time=datetime.now(ZoneInfo('Asia/Shanghai')).isoformat()))
             raise
+        finally:
+            # CPU replay must use the same reduction order as uninterrupted runs.
+            torch.set_num_threads(previous_threads)
 
 
 def execute(args, old, cfg, proposed_plan, status_path):

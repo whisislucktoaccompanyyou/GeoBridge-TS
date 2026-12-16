@@ -1,9 +1,11 @@
 import csv
+import math
 from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image, ImageOps
 from scipy.ndimage import label
+from scipy.stats import rankdata
 from skimage.morphology import skeletonize
 from data.paired_pseudo import load_sample, restore_probability
 from data.fundus_manifest import atomic_json
@@ -29,6 +31,18 @@ def pr_auc(truth, scores):
     return float(np.sum((precision[1:]+precision[:-1])*.5*np.diff(recall)))
 
 
+def roc_auc(truth, scores):
+    """Mann–Whitney ROC area with average ranks for tied scores."""
+    truth, scores = np.asarray(truth, bool).ravel(), np.asarray(scores, np.float64).ravel()
+    positives = int(truth.sum())
+    negatives = int(truth.size - positives)
+    if not positives or not negatives:
+        return None
+    ranks = rankdata(scores, method='average')
+    positive_rank_sum = float(ranks[truth].sum())
+    return (positive_rank_sum - positives * (positives + 1) / 2) / (positives * negatives)
+
+
 def segmentation_metrics(prob, mask, valid, threshold):
     truth, pred = mask > 0, prob >= threshold
     v = valid > 0
@@ -40,11 +54,21 @@ def segmentation_metrics(prob, mask, valid, threshold):
     skp, skg = skeletonize(p), skeletonize(g)
     topology_precision = ratio((skp & g).sum(), skp.sum())
     topology_recall = ratio((skg & p).sum(), skg.sum())
-    cldice = None if topology_precision is None or topology_recall is None else ratio(2*topology_precision*topology_recall, topology_precision+topology_recall)
+    if topology_precision is None or topology_recall is None:
+        cldice = None
+    elif topology_precision + topology_recall == 0:
+        # Two nonempty skeletons with no hits are a defined complete mismatch.
+        cldice = 0.0
+    else:
+        cldice = 2*topology_precision*topology_recall / (topology_precision + topology_recall)
     dice = ratio(2*tp, 2*tp+fp+fn)
+    mcc_denominator = math.sqrt((tp+fp)*(tp+fn)*(tn+fp)*(tn+fn))
     return dict(dice=dice, score=None if dice is None else 100*dice, iou=ratio(tp, tp+fp+fn),
                 recall=ratio(tp, tp+fn), precision=ratio(tp, tp+fp), fnr=ratio(fn, tp+fn),
+                specificity=ratio(tn, tn+fp), accuracy=ratio(tp+tn, tp+fp+fn+tn),
+                mcc=ratio(tp*tn-fp*fn, mcc_denominator),
                 fdr=ratio(fp, tp+fp), fpr=ratio(fp, fp+tn), tp=tp, fp=fp, fn=fn, tn=tn,
+                roc_auc=roc_auc(truth[v], prob[v]) if v.any() else None,
                 pr_auc=pr_auc(truth[v], prob[v]) if v.any() else None, cldice=cldice,
                 predicted_components=int(label(p)[1]), target_components=int(label(g)[1]))
 

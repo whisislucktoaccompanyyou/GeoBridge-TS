@@ -4,3 +4,4 @@ Pillow>=10.0
 scipy>=1.11
 scikit-image>=0.22
 pytest>=8.0
+XlsxWriter>=3.1
