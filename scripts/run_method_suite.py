@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import multiprocessing
 import os
 import platform
+import shutil
 import sys
+import time
 import tomllib
+import traceback
 from collections import Counter
 from importlib.metadata import version
 from itertools import product
@@ -53,6 +57,7 @@ def parse_args(argv=None):
     parser.add_argument('--smoke', '--smoke-test', action='store_true',
                         help='使用隔离的 20+20+4 模拟数据、缩小网络并限制步数')
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--keep-going', action='store_true', help='单项失败后记录错误并继续剩余任务')
     args = parser.parse_args(argv)
     if 'all' in args.methods:
         args.methods = list(METHODS)
@@ -167,14 +172,42 @@ def prepare(args, cfg, root):
 
 
 def _worker(tasks, device, cfg, prepared, resume, environment):
+    if cfg['mock']:
+        torch.set_num_threads(1)
     if device.startswith('cuda'):
         torch.cuda.set_device(torch.device(device).index or 0)
     by_direction, pools, styles = prepared
+    failures = []
     for method, direction, seed in tasks:
         job = dict(cfg, method=method, direction=direction, seed=seed)
+        root = Path(cfg['paths']['output_dir']) / method / direction / f'seed_{seed}'
+        root.mkdir(parents=True, exist_ok=True)
+        started = time.time()
+        status = dict(state='running', started_at=started, updated_at=started,
+                      pid=os.getpid(), device=device)
+        atomic_json(root / 'task_status.json', status)
         print(f'[{device}] {method} {direction} seed={seed}', flush=True)
-        run_one(job, by_direction[direction], pools[METHODS[method].pool],
-                styles if method == 'style_kaggle' else [], device, resume, environment)
+        try:
+            with (root / 'console.log').open('a', encoding='utf-8', buffering=1) as stream:
+                with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+                    run_one(job, by_direction[direction], pools[METHODS[method].pool],
+                            styles if method == 'style_kaggle' else [], device, resume, environment)
+            status.update(state='completed')
+        except Exception:
+            error = traceback.format_exc()
+            (root / 'error.txt').write_text(error, encoding='utf-8')
+            status.update(state='failed', error=error)
+            failures.append((method, direction, seed))
+            if not environment.get('keep_going'):
+                raise
+            print(f'失败 {root}，详见 error.txt；继续下一项', flush=True)
+        finally:
+            status.update(updated_at=time.time(), elapsed=time.time()-started)
+            atomic_json(root / 'task_status.json', status)
+            if device.startswith('cuda'):
+                torch.cuda.empty_cache()
+    if failures:
+        raise RuntimeError(f'队列中 {len(failures)} 项失败：{failures}')
 
 
 def queues(args):
@@ -213,8 +246,15 @@ def launch(args, cfg, prepared, environment):
             process = ctx.Process(target=_worker, args=(tasks, device, *shared))
             process.start()
             children.append(process)
-        for process in children:
-            process.join()
+        exported = -1
+        while any(p.is_alive() for p in children):
+            for process in children:
+                process.join(timeout=.5)
+            count = len(list(Path(cfg['paths']['output_dir']).glob('*/*/seed_*/test/summary.json')))
+            if count != exported and count:
+                export_bundle(cfg['paths']['output_dir'])
+                exported = count
+            time.sleep(1)
         if any(p.exitcode for p in children):
             raise RuntimeError(f'GPU 任务队列失败，退出码 {[p.exitcode for p in children]}')
     finally:
@@ -222,6 +262,42 @@ def launch(args, cfg, prepared, environment):
             if process.is_alive():
                 process.terminate()
                 process.join()
+
+
+def export_bundle(root):
+    root = Path(root)
+    rows = summarize(root)
+    workbook = export_results(root, rows) if rows else None
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    lines = ['# 七种方法双向实验结果', '',
+             f'更新时间：{datetime.now(ZoneInfo("Asia/Shanghai")):%Y-%m-%d %H:%M:%S}（北京时间）', '',
+             '7 个主方法 + 纯人工基线 + 5 个消融对照，各方向独立训练。', '',
+             '[Excel 完整结果](method_suite_results.xlsx) · [CSV 汇总](dataset_summary.csv)', '',
+             '| 方法 | 方向 | 种子 | 模拟 | 图数 | Dice | IoU | clDice | Precision | Recall | >70% |',
+             '|---|---|---|---|---|---|---|---|---|---|---|']
+    def number(value):
+        return '' if value is None else f'{value:.4f}'
+    for row in rows:
+        lines.append('| ' + ' | '.join(str(row[k]) for k in ('method', 'direction', 'seed', 'mock', 'n'))
+                     + ' | ' + ' | '.join(number(row[k]) for k in ('dice', 'iou', 'cldice', 'precision', 'recall'))
+                     + f' | {row["dice_over_070"]} |')
+    lines += ['', '差值、全部十项指标及逐图结果见 Excel / CSV。缺少的任务不会填入模拟或历史数值。', '',
+              '## 失败任务', '']
+    if not rows:
+        lines.insert(4, '尚无已完成的测试任务；完成首项后自动生成 Excel。')
+    failures = []
+    for path in sorted(root.glob('*/*/seed_*/task_status.json')):
+        status = json.loads(path.read_text(encoding='utf-8'))
+        if status['state'] == 'failed':
+            relative = path.parent.relative_to(root)
+            failures.append(f'- [{relative}]({relative}/error.txt)：{status["error"].strip().splitlines()[-1]}')
+    lines += failures or ['当前未记录失败任务。尚未完成的任务请通过进度命令查看。']
+    lines += ['', '每项目录保留 console.log、配置、权重、训练曲线、test/metrics.csv、概率图和误差图。', '']
+    temporary = root / 'README.md.tmp'
+    temporary.write_text('\n'.join(lines), encoding='utf-8')
+    temporary.replace(root / 'README.md')
+    return workbook
 
 
 def main(argv=None):
@@ -232,16 +308,46 @@ def main(argv=None):
                cwd=os.getcwd(), platform=platform.platform(), python=sys.version,
                packages={k: version(k) for k in ('torch', 'numpy', 'Pillow', 'scipy', 'scikit-image')},
                cuda=torch.version.cuda, visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'))
+    env['keep_going'] = args.keep_going
     with RunLock(root / '.suite.lock'):
+        if not args.resume and any(root.glob('*/*/seed_*/config.json')):
+            raise FileExistsError(f'{root} 已有训练任务，请用 --resume 或新输出目录')
+        snapshot = root / ('source_resume_'+str(time.time_ns()) if args.resume else 'source')
+        for directory in ('scripts', 'training', 'data', 'model', 'pseudo_labels'):
+            for source in (PROJECT / directory).rglob('*.py'):
+                target = snapshot / source.relative_to(PROJECT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+        shutil.copy2(PROJECT / 'configuration.py', snapshot / 'configuration.py')
         atomic_json(root / 'launch.json', env)
-        prepared = prepare(args, cfg, root)
-        if args.check_only:
-            return
+        plan = dict(started_at=time.time(), state='preparing', mock=cfg['mock'],
+                    pid=os.getpid(), config=cfg, queues=[dict(device=d, tasks=t) for d, t in queues(args)])
+        atomic_json(root / 'suite_status.json', plan)
         try:
+            prepared = prepare(args, cfg, root)
+            plan['pool_sizes'] = {k: len(v) for k, v in prepared[1].items()}
+            plan['state'] = 'checked' if args.check_only else 'running'
+            atomic_json(root / 'suite_status.json', plan)
+            if args.check_only:
+                return
             launch(args, cfg, prepared, env)
+            plan['state'] = 'completed'
+        except BaseException:
+            plan.update(state='failed', error=traceback.format_exc())
+            raise
         finally:
-            rows = summarize(root)
-        print(f'实验结果表 {export_results(root, rows)}', flush=True)
+            plan['updated_at'] = time.time()
+            atomic_json(root / 'suite_status.json', plan)
+            if not args.check_only:
+                original_error = sys.exc_info()[0]
+                try:
+                    print(f'实验结果表 {export_bundle(root)}', flush=True)
+                except Exception:
+                    plan.update(state='failed', export_error=traceback.format_exc())
+                    atomic_json(root / 'suite_status.json', plan)
+                    if original_error is None:
+                        raise
+                    traceback.print_exc()
 
 
 if __name__ == '__main__':

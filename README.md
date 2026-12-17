@@ -5,6 +5,7 @@
 参阅 [服务器交接文档](docs/七种分割方法_服务器交接.md) 和 [双向实验结果表](docs/七种分割方法_双向实验结果.xlsx)。服务器运行成功后，结果目录会自动生成 `method_suite_results.xlsx`。
 
 七种新方法、纯人工基线和五个消融统一使用 [方法套件说明](docs/method_suite.md) 中的入口。
+服务器双卡后台启动、自动汇总与预计完成时间见 [服务器并行运行说明](docs/七种方法_服务器并行运行.md)：`bash scripts/start_method_suite_server.sh` 启动，`bash scripts/status_method_suite.sh --watch 30` 查看进度。
 在 Linux 上先运行 `bash scripts/start_method_suite.sh --smoke` 即可检查完整流程。
 正式实验请复制 [配置模板](config/method_suite.example.toml) 为 `config/method_suite.local.toml`，填写真实数据路径，再运行 `bash scripts/start_method_suite.sh --check-only`。
 该套件只读取原图、人工标注和指定的离线伪标签，独立于下方历史 ABC 流程。

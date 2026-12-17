@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import random
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -209,6 +210,17 @@ def train_phase(model, phase, cfg, spec, device, folder, job_hash, *,
         start, running, best, curve = (state[k] for k in ('step', 'running', 'best', 'curve'))
         del state
 
+    # Separate telemetry from checkpoints: monitoring never needs to load weights.
+    phase_started = time.time()
+    last_progress = 0.
+    def progress(step):
+        nonlocal last_progress
+        last_progress = time.time()
+        atomic_json(folder.parent / f'progress_{phase}.json', dict(
+            phase=phase, step=step, total=total, initial_step=start,
+            started_at=phase_started, updated_at=last_progress,
+            elapsed=last_progress-phase_started, pid=os.getpid(), device=str(device)))
+    progress(start)
     model.train()
     for step in range(start+1, total+1):
         optimizer.zero_grad(set_to_none=True)
@@ -249,6 +261,8 @@ def train_phase(model, phase, cfg, spec, device, folder, job_hash, *,
                                   samplers={k: s.state_dict() for k, s in samplers.items()}))
             if end_epoch:
                 write_csv(folder.parent / (phase+'_curve.csv'), curve)
+        if end_epoch or step == total or time.time()-last_progress >= 10:
+            progress(step)
     return curve, teacher
 
 

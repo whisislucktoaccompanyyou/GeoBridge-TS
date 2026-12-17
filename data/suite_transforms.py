@@ -1,5 +1,6 @@
 """Coordinate-preserving RGB input pipeline for the method suite."""
 from pathlib import Path
+import time
 
 import numpy as np
 import torch
@@ -23,6 +24,7 @@ def read_rgb(row):
 def style_library(rows, path):
     """Kaggle RGB moments only. No mask, label selection or spatial warp."""
     library = []
+    started = time.time()
     for row in rows:
         im = read_rgb(row)
         im.thumbnail((256, 256), Image.Resampling.BILINEAR)
@@ -32,6 +34,10 @@ def style_library(rows, path):
             raise ValueError(f"无法提取风格 {row['sample_id']}")
         library.append(dict(sample_id=row['sample_id'], image_sha256=row['image_sha256'],
                             mean=pixels.mean(0).tolist(), std=pixels.std(0).tolist()))
+        if len(library) == 1 or len(library) % 25 == 0 or len(library) == len(rows):
+            atomic_json(Path(path).with_name('style_progress.json'), dict(
+                stage='style_library', step=len(library), total=len(rows),
+                started_at=started, updated_at=time.time(), elapsed=time.time()-started))
     atomic_json(Path(path), library)
     return library
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -185,6 +186,7 @@ def audit_kaggle(cfg, references, folder, need_x, need_p):
     images, pairs = _inputs(cfg['paths'], data['kaggle_parts'], need_x, need_p)
     index = _reference_index(references)
     seen, originals, accepted, checks = set(), [], [], []
+    started = time.time()
     for i, (sid, entry) in enumerate(images.items(), 1):
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', sid):
             raise ValueError(f'无效 Kaggle ID {sid}')
@@ -251,6 +253,10 @@ def audit_kaggle(cfg, references, folder, need_x, need_p):
         except (ValueError, OSError) as exc:
             check.update(status='rejected', error=str(exc))
         finally:
+            if i == 1 or i % 25 == 0 or i == len(images):
+                atomic_json(folder / 'progress.json', dict(stage='kaggle_audit', step=i,
+                            total=len(images), started_at=started, updated_at=time.time(),
+                            elapsed=time.time()-started))
             if i % 250 == 0:
                 print(f'Kaggle QC {i}/{len(images)}', flush=True)
     report = dict(scanned=len(images), originals=len(originals), accepted=len(accepted),
