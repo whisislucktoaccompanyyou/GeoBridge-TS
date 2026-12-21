@@ -73,9 +73,13 @@ def _cached_structure(path):
         return data['target'],data['weight']
 
 
-def sample_cached(row, seed, structure=False):
+def augmentation(seed):
     rng=random.Random(seed)
-    turns,flip=rng.randrange(4),rng.randrange(2)
+    return rng.randrange(4),rng.randrange(2)
+
+
+def sample_cached(row, seed, structure=False):
+    turns,flip=augmentation(seed)
     def tensor(arr,normal=True):
         if arr.ndim==2: arr=arr[None]
         elif arr.shape[0] not in (1,2): arr=arr.transpose(2,0,1)

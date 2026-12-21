@@ -43,7 +43,7 @@ def roc_auc(truth, scores):
     return (positive_rank_sum - positives * (positives + 1) / 2) / (positives * negatives)
 
 
-def segmentation_metrics(prob, mask, valid, threshold):
+def segmentation_metrics(prob, mask, valid, threshold, *, compute_auc=True):
     truth, pred = mask > 0, prob >= threshold
     v = valid > 0
     tp = int((pred & truth & v).sum())
@@ -68,8 +68,8 @@ def segmentation_metrics(prob, mask, valid, threshold):
                 specificity=ratio(tn, tn+fp), accuracy=ratio(tp+tn, tp+fp+fn+tn),
                 mcc=ratio(tp*tn-fp*fn, mcc_denominator),
                 fdr=ratio(fp, tp+fp), fpr=ratio(fp, fp+tn), tp=tp, fp=fp, fn=fn, tn=tn,
-                roc_auc=roc_auc(truth[v], prob[v]) if v.any() else None,
-                pr_auc=pr_auc(truth[v], prob[v]) if v.any() else None, cldice=cldice,
+                roc_auc=roc_auc(truth[v], prob[v]) if compute_auc and v.any() else None,
+                pr_auc=pr_auc(truth[v], prob[v]) if compute_auc and v.any() else None, cldice=cldice,
                 predicted_components=int(label(p)[1]), target_components=int(label(g)[1]))
 
 

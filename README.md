@@ -1,5 +1,9 @@
 # GeoBridge-TS
 
+## FIVES 实验六至八
+
+请先阅读 [服务器交接与验收](docs/FIVES实验六至八_服务器交接.md)。独立入口为 `scripts/run_fives_e6_e8.py`，使用 [实验配置](config/fives_e6_e8.json)。本机模拟可运行 `python scripts/run_fives_e6_e8.py --smoke`。
+
 ## DRIVE 与 STARE 双向 RGB 分割
 
 参阅 [服务器交接文档](docs/七种分割方法_服务器交接.md) 和 [双向实验结果表](docs/七种分割方法_双向实验结果.xlsx)。服务器运行成功后，结果目录会自动生成 `method_suite_results.xlsx`。

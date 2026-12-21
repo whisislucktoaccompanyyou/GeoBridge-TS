@@ -107,6 +107,9 @@ def _cache(entry):
     if row.get('fov_path'):
         source_keys.append('fov_path')
     inputs = {key: stamp(row[key]) for key in source_keys}
+    if cfg.get('verify_cache_hashes'):
+        for key, source in inputs.items():
+            source['sha256'] = sha256(row[key])
     signature = fingerprint(dict(inputs=inputs, size=cfg['image_size'],
                                  min_pixels=cfg['structure_min_pixels'],
                                  radius=cfg['structure_distance_radius']))
@@ -117,7 +120,12 @@ def _cache(entry):
                 if not Path(previous[key]).is_file():
                     break
             else:
-                return previous
+                if not cfg.get('verify_cache_hashes'):
+                    return previous
+                if (all(previous.get(k) == v for k, v in row.items())
+                        and all(Path(previous[k]).is_file() and sha256(previous[k]) == digest
+                                for k, digest in cache_hashes(previous).items())):
+                    return previous
     with Image.open(row['image_path']) as image:
         rgb = ImageOps.exif_transpose(image).convert('RGB')
     digest = sha256(row['image_path'])
@@ -175,6 +183,14 @@ def _cache(entry):
         result['structure_sha256'] = sha256(path)
     atomic_json(meta, result)
     return result
+
+
+def cache_hashes(row):
+    hashes = {'cached_'+name: digest for name, digest in row['cached_sha256'].items()}
+    hashes['fov_path'] = row['fov_sha256']
+    if row.get('cached_structure'):
+        hashes['cached_structure'] = row['structure_sha256']
+    return hashes
 
 
 def _map_cache(rows, root, cfg, stage):

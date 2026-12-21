@@ -61,9 +61,13 @@ def snapshot(root):
 
 
 def schedule(cfg,prepared,root,gpus,resume):
-    from training.fives_four_methods import make_plan,METHOD_NAMES
+    from training.fives_four_methods import make_plan
     from training.fives_four_reports import export
     jobs=make_plan(cfg,prepared)
+    schedule_jobs(cfg,prepared,root,gpus,resume,jobs,Path(__file__).resolve(),export)
+
+
+def schedule_jobs(cfg,prepared,root,gpus,resume,jobs,entry,export):
     if not resume and any((root/'jobs').glob('*/status.json')):
         raise FileExistsError('已有任务记录，请用 --resume 或新的输出目录')
     plan=dict(jobs=jobs,gpus=gpus,config_hash=fingerprint(cfg),data_hash=prepared['data_hash'])
@@ -83,7 +87,9 @@ def schedule(cfg,prepared,root,gpus,resume):
         nonlocal stopping
         stopping=True
         for child,_,_,_ in active.values():
-            try:os.killpg(child.pid,signum)
+            try:
+                if os.name=='nt':child.terminate()
+                else:os.killpg(child.pid,signum)
             except ProcessLookupError:pass
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
     export(root)
@@ -114,7 +120,7 @@ def schedule(cfg,prepared,root,gpus,resume):
                 env=dict(os.environ,FIVES_WORKER_GPU=str(gpu))
                 if gpu!='cpu':env['CUDA_VISIBLE_DEVICES']=str(gpu)
                 stream=(folder/'console.log').open('a',encoding='utf-8',buffering=1)
-                child=subprocess.Popen([sys.executable,'-B','-u',str(Path(__file__).resolve()),
+                child=subprocess.Popen([sys.executable,'-B','-u',str(entry),
                        '--worker',ready['id'],'--run-dir',str(root)],cwd=PROJECT,env=env,
                        stdin=subprocess.DEVNULL,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
                 began=time.time()
@@ -134,11 +140,15 @@ def schedule(cfg,prepared,root,gpus,resume):
     finally:
         for child,_,stream,_ in active.values():
             if child.poll() is None:
-                try:os.killpg(child.pid,signal.SIGTERM)
+                try:
+                    if os.name=='nt':child.terminate()
+                    else:os.killpg(child.pid,signal.SIGTERM)
                 except ProcessLookupError:pass
                 try:child.wait(timeout=15)
                 except subprocess.TimeoutExpired:
-                    os.killpg(child.pid,signal.SIGKILL);child.wait()
+                    if os.name=='nt':child.kill()
+                    else:os.killpg(child.pid,signal.SIGKILL)
+                    child.wait()
             stream.close()
         export(root)
     if any(s['state']!='completed' for s in states.values()):
