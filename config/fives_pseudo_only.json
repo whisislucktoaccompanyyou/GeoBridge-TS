@@ -1,0 +1,7 @@
+{
+  "history_dir": "runs/fives_e6_e8_20261221_initial",
+  "output_dir": "runs/fives_e9_pseudo_only",
+  "seed": 2026,
+  "device": "cuda:0",
+  "include_three_epochs": true
+}

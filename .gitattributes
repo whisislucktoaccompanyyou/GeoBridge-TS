@@ -1,1 +1,4 @@
 scripts/start_method_suite.sh text eol=lf
+scripts/*fives_pseudo_only.sh text eol=lf
+weights/fr_unet/SHA256.txt text eol=lf
+weights/fr_unet/preview_finetuned.pth binary

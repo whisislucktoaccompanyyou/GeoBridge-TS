@@ -143,22 +143,24 @@ def checked_source(root, job_id, data):
     return result
 
 
-def run_training(cfg, data, job, root, device, resume=True):
+def run_training(cfg, data, job, root, device, resume=True, *, pseudo_only=False):
     folder = root/'jobs'/job['id']
     folder.mkdir(parents=True, exist_ok=True)
     pre = job['kind'] == 'pretrain'
+    if pseudo_only and (not pre or job['deps'] or job['pool'] not in ('E6', 'E8')):
+        raise ValueError('E9 只允许从随机初始化开始固定步数的 E6/E8 预训练')
     seed = job['seed']
     seed_everything(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     model = build_model(cfg, job['structure']).to(device)
-    for name in (job['pool'], 'validation', 'fit'):
+    for name in ((job['pool'],) if pseudo_only else (job['pool'], 'validation', 'fit')):
         path = data['paths'][name]
         if sha256(path) != data['source_hashes'][path]:
             raise ValueError(f'训练清单发生变化 {path}')
     pool = read_jsonl(data['paths'][job['pool']])
-    val = read_jsonl(data['paths']['validation'])
-    fit = read_jsonl(data['paths']['fit'])
+    val = [] if pseudo_only else read_jsonl(data['paths']['validation'])
+    fit = [] if pseudo_only else read_jsonl(data['paths']['fit'])
     initialization = 'random'
     if job['deps']:
         parent = job['deps'][0]
@@ -235,11 +237,12 @@ def run_training(cfg, data, job, root, device, resume=True):
         third = step == job.get('three_epochs')
         reporting = final or third or step % interval == 0
         if reporting:
-            progress(step, 'validation')
-            scores = diagnose(model, val, device, folder/'validation'/str(step), sweep=pre,
-                              cases=cfg['case_count'] if final or not step else 0)
+            progress(step, 'checkpoint' if pseudo_only else 'validation')
+            scores = {'dice': None} if pseudo_only else diagnose(
+                model, val, device, folder/'validation'/str(step), sweep=pre,
+                cases=cfg['case_count'] if final or not step else 0)
             score = scores['dice']
-            if pre or step == 0 or final:
+            if not pseudo_only and (pre or step == 0 or final):
                 fit_metrics = diagnose(model, fit, device, folder/'training_fit'/str(step), fit=True)
                 scores.update({'fit_'+k: fit_metrics[k] for k in ('dice', 'precision', 'recall')})
             if third:

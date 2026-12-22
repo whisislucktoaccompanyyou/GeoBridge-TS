@@ -13,6 +13,7 @@ config/*.local.toml
 # 模型权重、运行日志和任务账本（输出位置可在配置中修改）。
 *.pt
 *.pth
+!/weights/fr_unet/preview_finetuned.pth
 *.ckpt
 *.safetensors
 *.log
