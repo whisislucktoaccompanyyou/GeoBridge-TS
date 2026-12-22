@@ -330,7 +330,11 @@ def prepare(cfg):
 
         with ThreadPoolExecutor(max_workers=cfg['prepare_workers']) as workers:
             labeled = list(records(human, 'human'))
-            seen = set(unique(labeled, 'image_sha256'))
+            # FIVES contains repeated original-image bytes with distinct manual
+            # masks in the frozen historical split. Keep both labeled records
+            # for protocol compatibility, while still rejecting duplicate IDs.
+            unique(labeled, 'sample_id')
+            seen = {row['image_sha256'] for row in labeled}
             refs = [int(r['phash'], 16) for r in labeled]
             new, old = [], []
             ordered = sorted(pool, key=lambda r: r['part'] != 'part_01')
