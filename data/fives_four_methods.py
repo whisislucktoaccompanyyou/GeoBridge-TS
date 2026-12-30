@@ -24,13 +24,15 @@ from pseudo_labels.jobs import RunLock
 
 PROJECT = Path(__file__).resolve().parents[1]
 PATHS = ('fives_root', 'drive_root', 'stare_images', 'stare_masks',
-         'accepted_manifest', 'audit_manifest', 'output_dir')
+         'accepted_manifest', 'audit_manifest', 'output_dir', 'probability_root')
 
 
 def load_config(path=None, output=None, smoke=False):
     path = Path(path or PROJECT / 'config/fives_four_methods.json').resolve()
     cfg = json.loads(path.read_text(encoding='utf-8'))
     for key in PATHS:
+        if key not in cfg:
+            continue
         cfg[key] = str((PROJECT / Path(cfg[key]).expanduser()).resolve())
     if output:
         cfg['output_dir'] = str(Path(output).expanduser().resolve())
@@ -47,7 +49,9 @@ def load_config(path=None, output=None, smoke=False):
                 'checkpoint_every', 'prepare_workers', 'metrics_workers', 'consistency_ramp'):
         if not isinstance(cfg[key], int) or cfg[key] < 1:
             raise ValueError(f'{key} 必须为正整数')
-    if cfg['image_size'] % (2**cfg['depth']) or min(cfg['counts']) < 1:
+    # Zero is a valid no-human-label control. Its training branch is handled
+    # by the experiment scheduler as a frozen pretrained checkpoint.
+    if cfg['image_size'] % (2**cfg['depth']) or min(cfg['counts']) < 0:
         raise ValueError('画布或子集大小错误')
     if not 0 < cfg['confidence'] < 1 or not 0 <= cfg['ema_decay'] < 1:
         raise ValueError('教师置信度或 EMA 衰减错误')
@@ -104,6 +108,14 @@ def _cache(entry):
     folder = Path(root) / 'cache' / row['sample_id']
     meta = folder / 'record.json'
     source_keys = ['image_path', row['label_key']]
+    probability_path = None
+    if row.get('domain') == 'kaggle' and cfg.get('probability_root'):
+        image_path = Path(row['image_path'])
+        probability_path = Path(cfg['probability_root']) / image_path.parent.name / (image_path.stem + '.npy')
+        if not probability_path.is_file():
+            raise FileNotFoundError(f'缺少 FR-UNet 概率图 {probability_path}')
+        source_keys.append('probability_path')
+        row = dict(row, probability_path=str(probability_path))
     if row.get('fov_path'):
         source_keys.append('fov_path')
     inputs = {key: stamp(row[key]) for key in source_keys}

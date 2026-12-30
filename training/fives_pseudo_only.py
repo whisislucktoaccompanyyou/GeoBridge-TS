@@ -72,9 +72,21 @@ def manifests(history, seed, mock):
             elif r['official_split'] != 'test' or r['split'] != 'test' or r['label_key'] != 'gt_mask_path':
                 raise ValueError('只允许固定测试集')
         datasets[domain] = rows
+    # E6 and E8 intentionally point at the same 920-image pseudo-label pool.
+    # A global image-hash uniqueness check therefore rejects the very reuse
+    # that E9 is designed to evaluate. Keep sample IDs unique globally and
+    # reject image leakage only when the same bytes cross dataset domains.
     all_rows = sum(datasets.values(), [])
     unique(all_rows)
-    unique(all_rows, 'image_sha256')
+    image_domains = {}
+    for domain, rows in datasets.items():
+        for row in rows:
+            image_domains.setdefault(row['image_sha256'], set()).add(domain)
+    leaked = {digest: sorted(domains) for digest, domains in image_domains.items()
+              if len(domains) > 1}
+    if leaked:
+        digest, domains = next(iter(leaked.items()))
+        raise ValueError(f'跨数据域重复 image_sha256 {digest} {domains}')
     return cfg, data, datasets
 
 

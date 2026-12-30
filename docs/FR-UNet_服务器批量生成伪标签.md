@@ -119,6 +119,14 @@ CUDA_VISIBLE_DEVICES=0 nohup python -B -u scripts/fr_unet/batch.py run \
 echo "PID=$!  LOG=$LOG"
 ```
 
+项目也提供后台启动和状态脚本。它们默认使用项目旁边的 `kaggle(good)`，也可以通过 `FR_UNET_BASE` 指定根目录。脚本会把 PID、日志和进度写入 `FR_UNet_audit`，适合断开 SSH 后继续运行。
+
+```bash
+FR_UNET_BASE="$BASE" CUDA_VISIBLE_DEVICES=0 bash scripts/start_fr_unet_batch.sh --dtype "$DTYPE"
+FR_UNET_BASE="$BASE" bash scripts/status_fr_unet_batch.sh
+watch -n 30 "FR_UNET_BASE='$BASE' bash scripts/status_fr_unet_batch.sh"
+```
+
 默认依次处理分片 2～8。同一数据根目录只允许一个进程写入。`--parts 2 3` 可限定分片，适合定向重试。若重新登录，先恢复 `BASE`、`AUDIT`、`DTYPE` 变量，并从审计目录选择对应日志。
 
 ```bash

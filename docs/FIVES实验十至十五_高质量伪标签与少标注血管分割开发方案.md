@@ -239,6 +239,43 @@ H 与 P 的人工阶段应有相同优化器、学习率、验证频率、训练
 | [历史外部分割器评估](../training/fives_teacher.py)、[权重说明](../weights/fr_unet/README.md) | 沿用逐图和协议核验。旧校验只记录 CHASEDB1 基础来源，新协议另存 DRIVE 微调信息，验证真实文件 SHA256 与 `weights/fr_unet/SHA256.txt` 一致 |
 | [服务器批量生成说明](FR-UNet_服务器批量生成伪标签.md)、[实验九说明](实验九_纯伪标签训练与评估.md) | 原始推理几何、概率格式、血缘记录和拟合评价约定 |
 
+## 8. 本次首轮实现与启动入口
+
+本轮新增以下入口。`scripts/build_all_newpseudo_manifest.py` 会按原图分片和主文件名配对 `新分割_part_01` 到 `新分割_part_08`，逐张检查尺寸、方向、二值像素和 SHA256，并生成不可变清单。它不会改写原图、原标签或历史清单。
+
+- `config/fives_e10_e15_512.json` 使用 512 画布、2026 种子、64 张人工训练子集和 23103 步伪标签结构预训练。
+- `scripts/run_fives_e10_e15.py` 共享一次 E10 结构预训练，然后分叉 E10、E12-A/B/C 和 E14-A/B/C。每个分支独立创建优化器、采样器和检查点，验证和测试阶段使用同一固定清单。
+- `scripts/start_fives_e10_e15.sh` 是后台启动脚本。
+- `scripts/status_fives_e10_e15.sh` 是只读进度查看脚本。
+- `config/fives_e11_A.json`、`config/fives_e11_B.json` 与 `scripts/start_fives_e11.sh` 分别提供 E11-A 的 768 画布和 E11-B 的 1024 画布。它们复用同一分叉逻辑，但使用各自独立缓存和输出目录。
+- `scripts/run_fives_e15_fr_unet.py` 和 `scripts/start_fives_e15.sh` 提供 E15-A/B/C 的灰度 FR-UNet 初筛。A 从随机初始化开始，B 直接使用 `preview_finetuned.pth` 微调，C 先用 Kaggle 伪标签再微调。
+
+E13 需要 7701 张图的连续概率文件。当前 `FR_UNet_probabilities/part_01` 尚未提供，因此默认首轮不会把二值标签冒充概率标签。补齐并审计全部概率文件后，再显式加入 `--include-e13`。
+
+服务器启动命令如下，GPU1 已有任务时调度器仍会保留该卡，避免强行抢占。两张卡均空闲时会自动并行使用 0、1。
+
+```bash
+cd /mnt/diskb5/ruining_private/Sunennan/伪标签转回医学图像/GeoBridge-TS
+bash scripts/start_fives_e10_e15.sh
+# 需要做高分辨率初筛时，另开独立输出目录
+bash scripts/start_fives_e11.sh 768
+bash scripts/start_fives_e11.sh 1024
+```
+
+查看当前进度：
+
+```bash
+bash scripts/status_fives_e10_e15.sh runs/fives_e10_e15_20261222_all_new --watch 30
+```
+
+单个分支的详细日志位于 `runs/fives_e10_e15_20261222_all_new/jobs/<任务名>/console.log`，调度器日志位于同目录的 `server.log`。
+
+已完成首轮结果表位于 `runs/fives_e10_e15_20261222_all_new/E10_E14结果汇总.xlsx`，同目录提供 Markdown 快速预览。E11、E13、E15 的聚合进度命令如下。
+
+```bash
+bash scripts/status_fives_e11_e13_e15.sh --watch 30
+```
+
 建议新增以下文件，可按项目实际结构合并。最终交给服务器的文档要与实现后的命令一致。
 
 ```text

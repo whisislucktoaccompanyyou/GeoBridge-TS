@@ -1,5 +1,6 @@
 """Linux E9 entry. All relative paths resolve against GeoBridge-TS."""
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -25,6 +26,9 @@ def show(root):
                 row['eta_seconds'] = round((row['total']-row['step'])*row['elapsed']/n)
             status.update(row)
     status['seconds_since_update'] = round(time.time()-status.get('updated_at', status['updated']))
+    if status.get('eta_seconds') is not None:
+        finish = datetime.now(timezone(timedelta(hours=8))) + timedelta(seconds=status['eta_seconds'])
+        status['estimated_finish_beijing'] = finish.isoformat(timespec='seconds')
     if status['state'] not in ('completed', 'failed') and sys.platform.startswith('linux'):
         status['pid_present'] = Path('/proc', str(status['pid'])).exists()
     print(json.dumps(status, ensure_ascii=False, indent=2))

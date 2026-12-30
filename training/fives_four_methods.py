@@ -20,6 +20,7 @@ from configuration import fingerprint, sha256
 from data.fundus_manifest import atomic_json
 from data.fives_four_methods import read_jsonl, save_image
 from data.paired_pseudo import StatefulSampler, restore_probability
+from data.suite_transforms import structure_targets
 from model.method_suite import RGBUNet, StructureAuxUNet, primary_logits
 from model.ema_teacher import make_teacher, update_ema
 from training.checkpoints import seed_everything, rng_state, restore_rng
@@ -89,6 +90,16 @@ def sample_cached(row, seed, structure=False):
         return result/255 if normal else result
     batch={key:tensor(_cached_image(row[path])) for key,path in
            [('image','cached_image'),('mask','cached_mask'),('valid','cached_fov')]}
+    if row.get('probability_path'):
+        raw = np.load(row['probability_path'], allow_pickle=False)
+        if raw.ndim != 2 or not np.isfinite(raw).all() or raw.min() < 0 or raw.max() > 1:
+            raise ValueError(f'概率图格式或范围错误 {row["sample_id"]}')
+        info = row['transform']
+        resized = Image.fromarray(raw.astype(np.float32), mode='F').resize(
+            (info['width'], info['height']), Image.Resampling.BILINEAR)
+        canvas = Image.new('F', (info['canvas'], info['canvas']), 0)
+        canvas.paste(resized, (info['left'], info['top']))
+        batch['probability'] = tensor(np.asarray(canvas, dtype=np.float32), False)
     if structure:
         target,weight=_cached_structure(row['cached_structure'])
         batch.update(structure_target=tensor(target,False),structure_weight=tensor(weight,False))
@@ -101,6 +112,8 @@ def _batch(rows, seeds, device, structure=False):
 
 
 def segmentation(logits,batch,weight=None):
+    if isinstance(logits, dict):
+        logits = primary_logits(logits)
     return segmentation_loss(logits.sigmoid(),batch['mask'],batch['valid'] if weight is None else weight)
 
 
@@ -181,19 +194,23 @@ def run_training(cfg,prepared,job,root,device,resume=False):
     seed_everything(cfg['seed'])
     torch.backends.cudnn.benchmark=False
     torch.backends.cudnn.deterministic=True
+    variant=job.get('variant','standard')
     is_pretrain=job['kind'].startswith('pretrain_')
-    is_structure=job['kind']=='pretrain_structure'
+    is_structure=job['kind']=='pretrain_structure' or variant == 'structure_finetune'
     model=build_model(cfg,is_structure).to(device)
     job_hash=fingerprint(dict(config=cfg,data=prepared['data_hash'],job=job))
     source=[] if is_pretrain else read_jsonl(prepared['paths']['train_'+str(job['count'])])
     validation=read_jsonl(prepared['paths']['validation'])
-    pool=read_jsonl(prepared['paths']['kaggle']) if is_pretrain or job['kind']=='joint' else []
+    pool=read_jsonl(prepared['paths']['kaggle']) if is_pretrain or job['kind']=='joint' or variant == 'mixed' else []
     initialization='random'
     if job['deps']:
         initial=Path(root)/'jobs'/job['deps'][0]/'selected.pt'
         state=torch.load(initial,map_location='cpu',weights_only=True)
         if state['data_hash']!=prepared['data_hash']:raise ValueError('初始化数据指纹错误')
-        model.load_state_dict(base_weights(state['model']),strict=True)
+        # E12-B deliberately retains the auxiliary structure head. Other branches
+        # export and load the deployment (single segmentation head) weights.
+        source_state = state['model'] if variant == 'structure_finetune' else base_weights(state['model'])
+        model.load_state_dict(source_state,strict=True)
         initialization=dict(source=job['deps'][0],sha256=sha256(initial),selected_step=state['step'],
                             validation_dice=state.get('val_dice'))
     teacher=make_teacher(model) if job['kind']=='joint' else None
@@ -238,14 +255,68 @@ def run_training(cfg,prepared,job,root,device,resume=False):
     model.train()
     for step in range(start+1,job['steps']+1):
         absolute=global_offset+step
+        if variant == 'fixed_bn':
+            # Keep affine parameters trainable while freezing running statistics.
+            for module in model.modules():
+                if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+                    module.eval()
+        if variant == 'progressive':
+            # 1-1000 decoder only, 1001-3000 bottleneck + last encoder block,
+            # then the complete network. Optimizer state remains intact.
+            for parameter in model.parameters():
+                parameter.requires_grad_(True)
+            if step <= 1000:
+                for parameter in model.encoder.parameters():
+                    parameter.requires_grad_(False)
+            elif step <= 3000:
+                for parameter in model.encoder.encoders[:-1].parameters():
+                    parameter.requires_grad_(False)
         optimizer.zero_grad(set_to_none=True)
         numbers={}
-        if source:
+        other=0.0
+        use_human = bool(source) and not (variant == 'mixed' and absolute % 4 == 0)
+        if use_human:
             human=_batch([source[samplers['human'].next()]],[cfg['seed']+4*absolute],device)
-            human_loss=segmentation(model(human['image']),human)
+            human_output=model(human['image'])
+            human_loss=segmentation(human_output,human)
+            if variant == 'cldice':
+                # Differentiable soft skeletonization. The max-pool formulation is
+                # stable for empty masks and keeps the prediction branch in graph.
+                pred=primary_logits(human_output).sigmoid()
+                skel=pred
+                for _ in range(int(job.get('soft_skeleton_iterations',10))):
+                    eroded=-torch.nn.functional.max_pool2d(-skel,3,1,1)
+                    opened=torch.nn.functional.max_pool2d(eroded,3,1,1)
+                    skel=torch.relu(skel-opened)
+                target=human['mask']
+                target_skel=target
+                for _ in range(int(job.get('soft_skeleton_iterations',10))):
+                    eroded=-torch.nn.functional.max_pool2d(-target_skel,3,1,1)
+                    opened=torch.nn.functional.max_pool2d(eroded,3,1,1)
+                    target_skel=torch.relu(target_skel-opened)
+                valid=human['valid']
+                recall=(2*(skel*target*valid).sum()+1e-6)/((skel*valid).sum()+(target*valid).sum()+1e-6)
+                precision=(2*(target_skel*pred*valid).sum()+1e-6)/((target_skel*valid).sum()+(pred*valid).sum()+1e-6)
+                human_loss=human_loss+float(job.get('cldice_weight',0.2))*(1-(2*precision*recall/(precision+recall+1e-6)))
+            elif variant == 'error_weighted':
+                # A fixed, pre-computed proxy for FN/FP emphasis. It is derived
+                # from the current batch labels and never feeds validation data.
+                weight=human['valid']*(1+2*(human['mask']>0).float())
+                human_loss=segmentation(primary_logits(human_output),human,weight)
+            if variant == 'structure_finetune' and isinstance(human_output,dict):
+                # Derive the auxiliary target from the same manually labelled
+                # canvas. This head is exported separately from deployment.
+                target, target_weight = structure_targets(
+                    human['mask'][0].detach().cpu(), human['valid'][0].detach().cpu(),
+                    cfg['structure_min_pixels'], cfg['structure_distance_radius'])
+                aux_batch=dict(human, structure_target=target[None].to(device),
+                               structure_weight=target_weight[None].to(device))
+                human_loss=human_loss+structure_loss(human_output,aux_batch,cfg)
             human_loss.backward()
             numbers['human_loss']=float(human_loss)
-        if pool:
+        use_pseudo = bool(pool) and (is_pretrain or job['kind']=='joint' or
+                                     variant != 'mixed' or absolute % 4 == 0)
+        if use_pseudo:
             batch_size=2 if job['kind']=='joint' else 1
             indices=[samplers['pseudo'].next() for _ in range(batch_size)]
             batch=_batch([pool[i] for i in indices],
@@ -257,7 +328,22 @@ def run_training(cfg,prepared,job,root,device,resume=False):
                 numbers.update(pseudo_loss=float(pseudo),consistency_loss=float(consistency),lambda_consistency=weight,**stats)
             else:
                 output=model(batch['image'])
-                other=segmentation(primary_logits(output),batch)
+                if variant in ('confidence_weighted', 'soft_probability'):
+                    if 'probability' not in batch:
+                        raise ValueError(f'{variant} 需要离线 FR-UNet 概率图')
+                    probability=batch['probability'].clamp(0,1)
+                    if variant == 'confidence_weighted':
+                        confidence=batch['valid']*(0.3+0.7*(2*probability-1).abs())
+                        other=segmentation(primary_logits(output),batch,confidence)
+                    else:
+                        logits=primary_logits(output)
+                        prob=logits.sigmoid()
+                        weight=batch['valid']
+                        bce=torch.nn.functional.binary_cross_entropy(prob,probability,reduction='none')
+                        dice=1-(2*(probability*prob*weight).sum()+1e-6)/((prob*weight).sum()+(probability*weight).sum()+1e-6)
+                        other=(bce*weight).sum()/weight.sum().clamp_min(1)+dice
+                else:
+                    other=segmentation(primary_logits(output),batch)
                 numbers['pseudo_loss']=float(other)
                 if is_structure:
                     auxiliary=structure_loss(output,batch,cfg)
@@ -303,7 +389,8 @@ def run_training(cfg,prepared,job,root,device,resume=False):
                step=job['steps'],teacher_updates=job['steps'] if teacher is not None else 0,
                data_hash=prepared['data_hash'],job_hash=job_hash))
     if is_pretrain:
-        save_state(folder/'selected.pt',dict(model=base_weights(model.state_dict()),step=job['steps'],
+        exported=model.state_dict() if job.get('keep_structure_head') else base_weights(model.state_dict())
+        save_state(folder/'selected.pt',dict(model=exported,step=job['steps'],
                    global_step=job['steps'],val_dice=None,data_hash=prepared['data_hash'],job_hash=job_hash))
     columns=list(dict.fromkeys(k for row in curve for k in row))
     save_curve(folder,[{k:row.get(k) for k in columns} for row in curve])
